@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -55,6 +56,87 @@ class ExtractionRegressions(unittest.TestCase):
                 archive.writestr(member, data)
         return path
 
+    def test_raw_and_corrupt_splits(self):
+        data = self.zip().read_bytes()
+        for i, block in enumerate((data[:45], data[45:80], data[80:]), 1):
+            (self.base / f'raw.z0{i}.mp4').write_bytes(block)
+        self.expect_code(self.run_cli('extract', self.base / 'raw.z03.mp4', self.base / 'raw'), 0)
+        self.assertEqual((self.base / 'raw/sub/hello.txt').read_bytes(), b'hello\n')
+        (self.base / 'bad.7z.001').write_bytes(b'garbage')
+        (self.base / 'bad.7z.002').write_bytes(b'garbage')
+        self.expect_code(self.run_cli('list', self.base / 'bad.7z.002'), 3)
+
+    @unittest.skipUnless(sys.platform in ('darwin', 'win32'), 'platform code page backend')
+    def test_legacy_zip_password(self):
+        password = '中文'
+        path = self.base / 'legacy.zip'
+        write_encrypted_zip(path, 'entry', b'payload', password.encode('gbk'))
+        book = self.base / 'book'
+        book.write_bytes(('wrong\n' + password + '\n').encode())
+        result = self.run_cli('try-passwords', path, book)
+        self.expect_code(result, 0)
+        self.assertIn(b'matched 1', result.stdout)
+        self.expect_code(self.run_cli('extract', path, self.base / 'out', password), 0)
+        self.assertEqual((self.base / 'out/entry').read_bytes(), b'payload')
+
+    def test_raw_three_digit_and_truncated(self):
+        data = self.zip(members={'payload': os.urandom(8000)}).read_bytes()
+        for i in range(100):
+            part = self.base / f'raw.z{i + 1:02}'
+            part.write_bytes(data[i * 80:(i + 1) * 80 if i < 99 else None])
+        self.expect_code(self.run_cli('test', part), 0)
+        single = self.base / 'single.z01'
+        single.write_bytes(data)
+        self.expect_code(self.run_cli('test', single), 0)
+        single.write_bytes(data[:-100])
+        result = self.run_cli('list', single)
+        self.expect_code(result, 10)
+        self.assertIn(b'single.zip', result.stdout + result.stderr)
+
+    def test_pkware_missing_disk(self):
+        data = bytearray(b'PK\x07\x08' + self.zip().read_bytes())
+        cd = data.index(b'PK\x01\x02')
+        struct.pack_into('<I', data, cd + 42, 4)
+        struct.pack_into('<HH', data, len(data) - 18, 2, 2)
+        struct.pack_into('<I', data, len(data) - 6, 0)
+        first = self.base / 'PART.Z01'
+        first.write_bytes(data[:42])
+        (self.base / 'part.ZIP').write_bytes(data[cd:])
+        result = self.run_cli('list', first)
+        self.expect_code(result, 10)
+        self.assertIn(b'part.z02', (result.stdout + result.stderr).lower())
+
+    @unittest.skipUnless(SEVEN, '7z required')
+    def test_disguised_seven(self):
+        (self.base / 'source').write_bytes(os.urandom(4096))
+        subprocess.run([SEVEN, 'a', '-mx=0', 'raw.7z', 'source'], cwd=self.base,
+                       check=True, capture_output=True)
+        data = (self.base / 'raw.7z').read_bytes()
+        for suffix in ('.mp4', '.删'):
+            (self.base / ('raw.7z.001' + suffix)).write_bytes(data[:2048])
+            last = self.base / ('raw.7z.002' + suffix)
+            last.write_bytes(data[2048:])
+            self.expect_code(self.run_cli('test', last), 0)
+
+    @unittest.skipUnless(SEVEN, '7z required')
+    def test_bounded_password_probe(self):
+        (self.base / 'empty').touch()
+        with (self.base / 'big').open('wb') as f:
+            f.truncate(40 << 20)
+        for ext in ('zip', '7z'):
+            name = self.base / ('secret.' + ext)
+            args = ['-mem=AES256'] if ext == 'zip' else []
+            subprocess.run([SEVEN, 'a', '-mx=0', '-psecret', *args, name, 'empty', 'big'],
+                           cwd=self.base, check=True, capture_output=True)
+            passwords = self.base / 'passwords'
+            passwords.write_bytes(b'wrong\nsecret\n')
+            start = time.monotonic()
+            result = self.run_cli('try-passwords', name, passwords)
+            elapsed = time.monotonic() - start
+            self.expect_code(result, 0)
+            self.assertIn(b'matched 1', result.stdout)
+            self.assertLess(elapsed, 0.5, ext)
+
     def test_zip_list_and_extract(self):
         data = secrets.token_bytes(1024 * 1024)
         archive = self.zip(members={"sub/hello.txt": data, "empty.txt": b""})
@@ -69,7 +151,8 @@ class ExtractionRegressions(unittest.TestCase):
 
     def test_tar_and_compressed_tar(self):
         for mode, suffix in (("w", ".tar"), ("w:gz", ".tar.gz"),
-                             ("w:bz2", ".tar.bz2"), ("w:xz", ".tar.xz")):
+                             ("w:bz2", ".tar.bz2"), ("w:xz", ".tar.xz"),
+                             ("w:gz", ".tar.gz.删"), ("w:xz", ".tar.xz.bak")):
             with self.subTest(suffix=suffix):
                 archive = self.base / ("archive" + suffix)
                 with tarfile.open(archive, mode) as tf:

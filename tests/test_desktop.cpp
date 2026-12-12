@@ -10,6 +10,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -50,7 +51,57 @@ class DesktopTests : public QObject {
                  QTest::currentTestFailed() ? "FAILED" : "ok");
     std::fflush(stderr);
   }
-  void initTestCase() { qputenv("ARCHIVER_7ZIP", engine.toUtf8()); }
+  void initTestCase() { QStandardPaths::setTestModeEnabled(true); qputenv("ARCHIVER_7ZIP", engine.toUtf8()); }
+  void volumeFamilies() {
+    QTemporaryDir temp(QDir::currentPath() + "/desktop-test-XXXXXX");
+    QVERIFY(temp.isValid());
+    for (const auto *name : {"foo.7z.001.mp4","foo.part1.rar.jpg","foo.zip.删","foo.zipsc","foo.z01"})
+      QCOMPARE(stripArchiveSuffix(name),QString("foo"));
+    const QList<QStringList> groups{
+      {"foo.7z.001.mp4","foo.7z.002.mp4"}, {"foo.part1.rar.jpg","foo.part2.rar.jpg"},
+      {"foo.zip.删"}, {"foo.zipsc"}, {"foo.zip","foo.Z01","foo.z02"},
+      {"foo.rar","foo.r00","foo.r01"}, {"foo.001.删","foo.002.删"},
+      {"foo.part01.rar","foo.part02.rar"}, {"foo.zip.mp4","foo.z01.mp4"}};
+    for (const auto &group : groups)
+      for (const auto &name : group) {
+        QFile file(temp.filePath(name));
+        QVERIFY(file.open(QFile::WriteOnly));
+      }
+    for (const auto &group : groups) {
+      QStringList expected;
+      for (const auto &name : group) expected.append(temp.filePath(name));
+      for (const auto &path : expected) QCOMPARE(collectSourceVolumePaths(path),expected);
+    }
+  }
+  void splitDeletion() {
+    QTemporaryDir temp(QDir::currentPath() + "/desktop-test-XXXXXX");
+    QVERIFY(temp.isValid());
+    QFile data(temp.filePath("file.txt"));
+    QVERIFY(data.open(QFile::WriteOnly));
+    data.write(QByteArray(5000,'z'));
+    data.close();
+    QProcess process;
+    process.setWorkingDirectory(temp.path());
+    process.start(sevenZip,{"a","-mx=0","-v1k","parts.7z","file.txt"});
+    QVERIFY(process.waitForFinished(15000));
+    QCOMPARE(process.exitCode(),0);
+    const QString source = temp.filePath("parts.7z.001");
+    const auto files = collectSourceVolumePaths(source);
+    QVERIFY(files.size() > 2);
+    MainWindow window;
+    auto *check = window.findChild<QCheckBox *>("deleteSourceCheck");
+    auto *mode = window.findChild<QComboBox *>("deleteSourceModeCombo");
+    QVERIFY(!check->isChecked() && !mode->isEnabled());
+    check->setChecked(true);
+    mode->setCurrentIndex(1);
+    window.openPath(source);
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isBusy(),10000);
+    window.findChild<QPushButton *>("quickExtractButton")->click();
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isBusy(),10000);
+    QVERIFY(QFile::exists(temp.filePath("parts/file.txt")));
+    for (const auto &path : files) QVERIFY(!QFile::exists(path));
+    QCOMPARE(QDir::fromNativeSeparators(window.findChild<QLineEdit *>("pathBar")->text()),temp.filePath("parts"));
+  }
   void openAndExtract() {
     QTemporaryDir temp(QDir::currentPath() + "/desktop-test-XXXXXX");
     QVERIFY(temp.isValid());
@@ -64,6 +115,14 @@ class DesktopTests : public QObject {
     QVERIFY(!window.findChild<QPushButton *>("openButton")->isEnabled());
     QTRY_VERIFY_WITH_TIMEOUT(!window.isBusy(), 10000);
     QCOMPARE(window.findChild<QTableView *>("archiveTable")->model()->rowCount(), 1);
+    auto *filter = window.findChild<QLineEdit *>("filterEdit");
+    auto *model = window.findChild<QTableView *>("archiveTable")->model();
+    filter->setText("absent");
+    QCOMPARE(model->rowCount(),0);
+    filter->setText("HELLO");
+    QCOMPARE(model->rowCount(),1);
+    filter->clear();
+    QCOMPARE(model->rowCount(),1);
     QVERIFY(extract->isEnabled());
     const QString dest = temp.path() + QStringLiteral("/输出😀");
     QTimer acceptExtract;
@@ -129,6 +188,8 @@ class DesktopTests : public QObject {
     const QString path = temp.path() + "/cancel.zip";
     QVERIFY(makeArchive(temp.path(), path, QByteArray(16 * 1024 * 1024, 'x')));
     MainWindow window;
+    window.findChild<QCheckBox *>("deleteSourceCheck")->setChecked(true);
+    window.findChild<QComboBox *>("deleteSourceModeCombo")->setCurrentIndex(1);
     window.openPath(path);
     QTRY_VERIFY_WITH_TIMEOUT(!window.isBusy(), 10000);
     QTimer acceptExtract;
@@ -146,6 +207,7 @@ class DesktopTests : public QObject {
     QVERIFY(window.findChild<QLabel *>("statusLabel")->text().contains(QStringLiteral("取消")));
     QVERIFY(!QFile::exists(temp.path() + "/out/hello.txt"));
     QVERIFY(window.findChild<QPushButton *>("extractButton")->isEnabled());
+    QVERIFY(QFile::exists(path));
   }
   void cancelledPasswordClearsPreviousList() {
     QTemporaryDir temp(QDir::currentPath() + "/desktop-test-XXXXXX");
@@ -303,6 +365,8 @@ class DesktopTests : public QObject {
     process.start(sevenZip, {"a", "-tzip", "outer.zip", "good.zip", "bad.zip"});
     QVERIFY(process.waitForFinished(15000)); QCOMPARE(process.exitCode(), 0);
     MainWindow window;
+    window.findChild<QCheckBox *>("deleteSourceCheck")->setChecked(true);
+    window.findChild<QComboBox *>("deleteSourceModeCombo")->setCurrentIndex(1);
     QString report;
     QTimer closeWarning;
     connect(&closeWarning, &QTimer::timeout, [&] {
@@ -320,6 +384,7 @@ class DesktopTests : public QObject {
     QVERIFY(window.findChild<QLabel *>("statusLabel")->text().contains(QStringLiteral("部分解压完成")));
     QVERIFY(report.contains("bad.zip")); QVERIFY(report.contains("good.zip"));
     QVERIFY(window.findChild<QAction *>("extractionReportAction")->isEnabled());
+    QVERIFY(QFile::exists(temp.filePath("outer.zip")));
   }
   void uiPreview() {
     const QString outputDir = qEnvironmentVariable("ARCHIVER_UI_PREVIEW_DIR");
@@ -345,11 +410,20 @@ class DesktopTests : public QObject {
     QTest::qWait(60);
     QVERIFY(window.grab().save(outputDir + "/main-window.png"));
     bool saved = false;
+    bool synced = false;
     QTimer capture;
     connect(&capture, &QTimer::timeout, [&] {
       if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
         if (dialog->findChild<QLineEdit *>("destinationEdit")) {
           saved = dialog->grab().save(outputDir + "/extraction-options.png");
+          auto *check = dialog->findChild<QCheckBox *>("dialogDeleteSourceCheck");
+          auto *mode = dialog->findChild<QComboBox *>("dialogDeleteSourceModeCombo");
+          if (check && mode) {
+            check->setChecked(true);
+            window.findChild<QComboBox *>("deleteSourceModeCombo")->setCurrentIndex(1);
+            synced = window.findChild<QCheckBox *>("deleteSourceCheck")->isChecked()
+                     && mode->isEnabled() && mode->currentIndex() == 1;
+          }
           dialog->reject();
         }
       }
@@ -357,6 +431,7 @@ class DesktopTests : public QObject {
     capture.start(50);
     window.findChild<QPushButton *>("extractButton")->click();
     QVERIFY(saved);
+    QVERIFY(synced);
   }
   void disguisedMp4WithLongTitleExtractsToLegalFolder() {
     const QString leaf = QStringLiteral("【3D】元梦之星人物手办雕刻 zbrush二次元游戏角色模型制作教程！ 【3D】元梦之星人物手办雕刻 zbrush二次元游戏角色模型制作教程！_1.mp4");

@@ -3,6 +3,8 @@
 
 import io
 import os
+from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -140,6 +142,9 @@ def main():
             "sfx.exe": exe_stub + zip_bytes,
             "sfx-trailing.exe": exe_stub + zip_bytes + suffix,
             "custom.zipsc": zip_bytes,
+            "false-first.bak": b"7z\xbc\xaf\x27\x1c" + b"X" * 512 + zip_bytes,
+            "fake-end.pdf": prefix + zip_bytes + b"mediaPK\x05\x06" + bytes(18),
+            "image.png": b"\x89PNG\r\n\x1a\n" + bytes(4) + b"IEND\xaeB\x60\x82" + zip_bytes,
         }
         for name, content in containers.items():
             path = os.path.join(tmp, name)
@@ -158,6 +163,23 @@ def main():
                 errors += fail(name + " extract")
             else:
                 print("ok", name)
+
+        tool = next((p for p in (Path(engine).with_name("7zz"), Path(engine).with_name("7z.exe"))
+                     if p.is_file()), None)
+        if tool:
+            with open(os.path.join(tmp, "big.dat"), "wb") as f:
+                f.truncate(34 << 20)
+            subprocess.run([tool, "a", "-mx=0", "big.7z", "big.dat"], cwd=tmp,
+                           check=True, capture_output=True)
+            movie = os.path.join(tmp, "large.mov")
+            with open(movie, "wb") as f, open(os.path.join(tmp, "big.7z"), "rb") as payload_file:
+                f.write(mp4_bytes(b""))
+                f.write(struct.pack(">I4sQ", 1, b"mdat", (42 << 20) + 16))
+                f.seek(42 << 20, 1)
+                shutil.copyfileobj(payload_file, f)
+            code, out, err = run(cli, engine, ["list", movie])
+            if code or "big.dat" not in out:
+                errors += fail("extended MP4 box followed by large 7z " + err)
 
         seven = None
         try:

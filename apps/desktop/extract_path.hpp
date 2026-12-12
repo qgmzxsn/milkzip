@@ -1,7 +1,9 @@
 #ifndef LOCAL_ARCHIVER_EXTRACT_PATH_HPP
 #define LOCAL_ARCHIVER_EXTRACT_PATH_HPP
 
-#include <QString>
+#include <QStringList>
+QString stripArchiveSuffix(QString name);
+QStringList collectSourceVolumePaths(const QString &archivePath);
 
 /* Folder name Windows will accept as a new directory. Strips archive and
    media suffixes, replaces \ / : * ? " < > | and control characters, and
