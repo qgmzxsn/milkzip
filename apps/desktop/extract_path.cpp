@@ -1,6 +1,7 @@
 #include "extract_path.hpp"
 
 #include <QDir>
+#include <QMap>
 #include <QFileInfo>
 #include <QRegularExpression>
 
@@ -12,11 +13,12 @@ bool endsWith(const QString &text, const QString &suffix) {
   return text.size() > suffix.size() && text.endsWith(suffix, Qt::CaseInsensitive);
 }
 
+}
+
 QString stripArchiveSuffix(QString name) {
-  // Remove a split-volume suffix before stripping the underlying format.
-  name.remove(QRegularExpression(QStringLiteral("[.](?:[0-9]{2,4}|[rz][0-9]{2})$"), QRegularExpression::CaseInsensitiveOption));
-  name.remove(QRegularExpression(QStringLiteral("[.]part[0-9]+(?=[.]rar$)"), QRegularExpression::CaseInsensitiveOption));
-  const QStringList suffixes = {
+  static const QRegularExpression split("(?i)(?:[.](?:[0-9]{3,4}|[r-z][0-9]{2})$|[.]part[0-9]+(?=[.]rar$))");
+  static const QStringList suffixes = {
+      ".删", ".bak", ".dat", ".bin", ".exe", ".sfx", ".zipsc", ".txt", ".zipx",
       QStringLiteral(".tar.gz"), QStringLiteral(".tar.bz2"), QStringLiteral(".tar.xz"),
       QStringLiteral(".tar.zst"), QStringLiteral(".tbz2"), QStringLiteral(".tgz"),
       QStringLiteral(".tbz"), QStringLiteral(".txz"), QStringLiteral(".tzst"),
@@ -35,10 +37,15 @@ QString stripArchiveSuffix(QString name) {
       QStringLiteral(".dmg"), QStringLiteral(".xar")};
   bool stripped = true;
   while (stripped) {
-    stripped = false;
+    const auto previous = name.size();
+    name.remove(split);
+    stripped = name.size() != previous;
     for (const QString &suffix : suffixes) {
       if (!endsWith(name, suffix)) continue;
       name.chop(suffix.size());
+      // A stream compressor wraps a single file. Keep its payload extension.
+      if ((suffix == ".gz" || suffix == ".xz" || suffix == ".bz2" || suffix == ".zst") &&
+          endsWith(name, ".txt")) return name;
       stripped = true;
       break;
     }
@@ -46,6 +53,51 @@ QString stripArchiveSuffix(QString name) {
   return name;
 }
 
+// Match the whole basename, including the outer disguise. In particular,
+// never mix x.001.bak with x.001 or x.part01.rar with x.part1.rar.
+QStringList collectSourceVolumePaths(const QString &archivePath) {
+  const QFileInfo source(archivePath);
+  if (!source.isFile()) return {};
+  const QStringList single{source.absoluteFilePath()};
+  if (source.isSymLink()) return single;
+  static const QRegularExpression pattern(
+      "(?i)^(.+?)(?:[.]part([0-9]+)[.]rar|[.]([0-9]{3,4})|[.](zip|z[0-9]{2})|[.](rar|[r-y][0-9]{2}))"
+      "((?:[.](?:删|bak|dat|bin|txt|exe|sfx|zipsc|zipx|mp4|m4v|mov|jpe?g|png|gif|bmp|webp|mkv|avi|webm))*)$");
+  const auto key = pattern.match(source.fileName());
+  if (!key.hasMatch()) return single;
+  const int family = key.captured(2).size() ? 2 : key.captured(3).size() ? 3 :
+                     key.captured(4).size() ? 4 : 5;
+  const QString digits = key.captured(family);
+  const auto width = digits.startsWith('0') || family == 3 ? digits.size() : 1;
+  QMap<int, QString> parts;
+  const auto files = source.dir().entryInfoList(QDir::Files | QDir::Hidden | QDir::NoSymLinks);
+  for (const auto &file : files) {
+    const auto match = pattern.match(file.fileName());
+    if (!match.hasMatch() || match.captured(family).isEmpty() ||
+        match.captured(1).compare(key.captured(1), Qt::CaseInsensitive) ||
+        match.captured(6).compare(key.captured(6), Qt::CaseInsensitive)) continue;
+    const QString token = match.captured(family).toLower();
+    int index = 0;
+    if (family <= 3) {
+      index = token.toInt();
+      if (!index || token != QString::number(index).rightJustified(width, '0')) continue;
+      --index;
+    } else if (family == 4 && token != "zip") {
+      index = token.mid(1).toInt();
+      if (!index) continue;
+    } else if (family == 5 && token != "rar") {
+      index = 1 + (token.front().unicode() - 'r') * 100 + token.mid(1).toInt();
+    }
+    if (parts.contains(index)) return single;
+    parts.insert(index, file.absoluteFilePath());
+  }
+  // A gap may indicate unrelated numbered files. Only follow a contiguous set.
+  QStringList paths;
+  for (int i = 0; parts.contains(i); ++i) paths.append(parts.value(i));
+  return paths.contains(source.absoluteFilePath()) ? paths : single;
+}
+
+namespace {
 bool reservedDeviceName(const QString &name) {
   QString stem = name;
   const int dot = stem.indexOf(QLatin1Char('.'));

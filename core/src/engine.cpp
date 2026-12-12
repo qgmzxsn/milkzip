@@ -42,6 +42,11 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
+#include <filesystem>
+#include <map>
+#include <set>
+namespace fs = std::filesystem;
 #include <memory>
 #include <string>
 #include <utility>
@@ -54,6 +59,9 @@
 #  include <windows.h>
 #else
 #  include <dirent.h>
+#  if defined(__APPLE__) || defined(__GLIBC__)
+#    include <iconv.h>
+#  endif
 #  include <dlfcn.h>
 #  include <fcntl.h>
 #  include <sys/stat.h>
@@ -247,7 +255,20 @@ bool all_digits(const std::string &s) {
 /* .7z.001 / .zip.001 / bare .001, pkzip .zNN, rar .rNN and .partN.rar.
    These open as archives. A plain file that only looks like a volume still
    has to parse. */
-Kind split_kind(const std::string &base) {
+std::string logical_name(const std::string &path) {
+  const auto base = basename_lower(path);
+  for (auto suffix : {".mp4", ".mov", ".jpg", ".jpeg", ".png", ".bak", ".dat", ".bin", ".txt", ".删", ".pdf"}) {
+    if (ends_with(base, suffix)) return path.substr(0, path.size() - strlen(suffix));
+  }
+  return path;
+}
+
+bool z_number(const std::string &ext) {
+  return ext.size() >= 3 && ext.size() <= 6 && ext[0] == 'z' && all_digits(ext.substr(1));
+}
+
+Kind split_kind(const std::string &input) {
+  const auto base = logical_name(input);
   size_t dot = base.rfind('.');
   if (dot == std::string::npos || dot == 0) return Kind::Unsupported;
   std::string ext = base.substr(dot + 1);
@@ -258,12 +279,8 @@ Kind split_kind(const std::string &base) {
     if (ends_with(stem, ".rar")) return Kind::Rar;
     return Kind::SevenZ;
   }
-  if (ext.size() == 3 && ext[0] == 'z' && ext[1] >= '0' && ext[1] <= '9' && ext[2] >= '0' &&
-      ext[2] <= '9') {
-    return Kind::Zip;
-  }
-  if (ext.size() == 3 && ext[0] == 'r' && ext[1] >= '0' && ext[1] <= '9' && ext[2] >= '0' &&
-      ext[2] <= '9') {
+  if (z_number(ext)) return Kind::Zip;
+  if (ext.size() == 3 && ext[0] >= 'r' && ext[0] <= 'y' && all_digits(ext.substr(1))) {
     return Kind::Rar;
   }
   if (ends_with(base, ".rar")) {
@@ -274,16 +291,17 @@ Kind split_kind(const std::string &base) {
 }
 
 bool numeric_volume_name(const std::string &path) {
-  std::string base = basename_lower(path);
+  std::string base = basename_lower(logical_name(path));
   size_t dot = base.rfind('.');
   if (dot == std::string::npos) return false;
   std::string ext = base.substr(dot + 1);
-  return ext.size() >= 2 && ext.size() <= 4 && all_digits(ext);
+  return z_number(ext) || (ext.size() >= 2 && ext.size() <= 4 && all_digits(ext));
 }
 
 Kind classify(const std::string &path) {
   std::string base = basename_lower(path);
   Kind split = split_kind(base);
+  base = logical_name(base);
   if (split != Kind::Unsupported) return split;
   if (ends_with(base, ".tar.gz") || ends_with(base, ".tgz")) return Kind::TarGz;
   if (ends_with(base, ".tar.bz2") || ends_with(base, ".tbz2") || ends_with(base, ".tbz"))
@@ -307,17 +325,6 @@ Kind classify(const std::string &path) {
       {".deb", Kind::Ar}, {".rpm", Kind::Rpm}, {".dmg", Kind::Dmg}, {".xar", Kind::Xar}};
   for (const auto &item : extra) if (ends_with(base, item.first)) return item.second;
   return Kind::Unsupported;
-}
-
-/* Media carriers, self-extracting executables, and content-detected custom
-   suffixes such as .zipsc. An executable is only read here; it is never run. */
-bool is_disguise_carrier(const std::string &path) {
-  std::string base = basename_lower(path);
-  return ends_with(base, ".mp4") || ends_with(base, ".m4v") || ends_with(base, ".mov") ||
-         ends_with(base, ".jpg") || ends_with(base, ".jpeg") || ends_with(base, ".png") ||
-         ends_with(base, ".gif") || ends_with(base, ".bmp") || ends_with(base, ".webp") ||
-         ends_with(base, ".avi") || ends_with(base, ".mkv") || ends_with(base, ".webm") ||
-         ends_with(base, ".exe") || ends_with(base, ".sfx") || ends_with(base, ".zipsc");
 }
 
 using CreateObjectFn = HRESULT(STDAPICALLTYPE *)(const GUID *, const GUID *, void **);
@@ -358,15 +365,24 @@ struct ListedEntry {
   int64_t modified_unix = -1;
 };
 
+using LayerFiles = std::set<fs::path>;
+
 struct VolumeContext {
+  const LayerFiles *allowed = nullptr;
   std::string directory;
   std::string archive_name;
   std::string missing;
   std::string next_absent;
+  std::string suffix;
+  bool raw_z = false;
+  uint64_t total = 0;
+  std::vector<std::string> used;
 };
 
 struct ArchiverArchive {
   EngineLib engine;
+  Kind resolved = Kind::Unsupported;
+  uint64_t offset = 0;
   CMyComPtr<IInStream> stream;
   CMyComPtr<IInArchive> archive;
   CMyComPtr<IInArchive> owner_archive;
@@ -378,6 +394,7 @@ struct ArchiverArchive {
   VolumeContext volumes;
   std::string fallback_name;
   bool native_lz4 = false;
+  bool legacy_zip = false;
 
   ~ArchiverArchive() {
     archive.Release();
@@ -1009,6 +1026,20 @@ bool regular_file_exists(const std::string &path) {
 #endif
 }
 
+std::string sibling(const std::string &path) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+  if (regular_file_exists(path)) return path;
+#endif
+  auto dir = parent_dir_of(path);
+  std::error_code ec;
+  fs::directory_iterator it(fs::u8path(dir.empty() ? "." : dir), ec);
+  for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+    auto name = it->path().filename().u8string();
+    if (basename_lower(name) == basename_lower(path)) return join_dir(dir, name);
+  }
+  return path;
+}
+
 bool next_volume_name(const std::string &name, std::string &out) {
   std::string lower = name;
   for (char &c : lower) {
@@ -1029,17 +1060,22 @@ bool next_volume_name(const std::string &name, std::string &out) {
     carry = d / 10;
     digits[k - 1] = static_cast<char>('0' + (d % 10));
   }
+  if (carry && i > 1 && lower[i - 2] == '.' && lower[i - 1] >= 'r' &&
+      lower[i - 1] < 'y' && digits.size() == 2) {
+    out = name.substr(0, i - 1) + static_cast<char>(name[i - 1] + 1) + digits;
+    return true;
+  }
   if (carry) digits.insert(digits.begin(), '1');
   out = name.substr(0, i) + digits + name.substr(digit_end);
   return out != name;
 }
 
-bool later_volume_exists(const std::string &dir, const std::string &missing_name) {
+bool later_volume_exists(const std::string &dir, const std::string &missing_name, const std::string &suffix) {
   std::string cur = missing_name;
   for (int step = 0; step < 8; ++step) {
     std::string next;
     if (!next_volume_name(cur, next)) return false;
-    if (regular_file_exists(join_dir(dir, next))) return true;
+    if (regular_file_exists(sibling(join_dir(dir, next + suffix)))) return true;
     cur = next;
   }
   return false;
@@ -1075,16 +1111,29 @@ Z7_COM7F_IMF(OpenCallback::GetStream(const wchar_t *name, IInStream **inStream))
   if (!volumes) return S_FALSE;
   std::string leaf;
   if (!safe_volume_leaf(name, leaf)) return S_FALSE;
-  std::string full = join_dir(volumes->directory, leaf);
-  FileInStream *raw = open_fd(full);
-  if (!raw) {
-    if (later_volume_exists(volumes->directory, leaf)) {
-      volumes->missing = leaf;
-      return E_FAIL;
-    }
-    if (volumes->next_absent.empty()) volumes->next_absent = leaf;
+  if (volumes->raw_z) {
+    auto dot = leaf.rfind('.');
+    if (dot == std::string::npos || !all_digits(leaf.substr(dot + 1))) return S_FALSE;
+    auto digits = std::to_string(strtoul(leaf.c_str() + dot + 1, nullptr, 10));
+    leaf = leaf.substr(0, dot + 1) + (digits.size() < 2 ? "z0" : "z") + digits;
+  }
+  std::string full = sibling(join_dir(volumes->directory, leaf + volumes->suffix));
+  if (volumes->allowed && !volumes->allowed->count(fs::u8path(full).lexically_normal())) {
+    volumes->next_absent = leaf + volumes->suffix;
     return S_FALSE;
   }
+  FileInStream *raw = open_fd(full);
+  if (!raw) {
+    if (later_volume_exists(volumes->directory, leaf, volumes->suffix)) {
+      volumes->missing = leaf + volumes->suffix;
+      return E_FAIL;
+    }
+    if (volumes->next_absent.empty()) volumes->next_absent = leaf + volumes->suffix;
+    return S_FALSE;
+  }
+  volumes->used.push_back(full);
+  UInt64 bytes = 0;
+  if (static_cast<IStreamGetSize *>(raw)->GetSize(&bytes) == S_OK) volumes->total += bytes;
   CMyComPtr<IInStream> held(raw);
   *inStream = held.Detach();
   return S_OK;
@@ -1249,7 +1298,12 @@ std::string archive_error_text(IInArchive *archive) {
 
 void fill_volume_context(VolumeContext &ctx, const std::string &path) {
   ctx.directory = parent_dir_of(path);
-  ctx.archive_name = base_name_of(path);
+  ctx.archive_name = logical_name(base_name_of(path));
+  ctx.suffix = base_name_of(path).substr(ctx.archive_name.size());
+  ctx.raw_z = false;
+  ctx.used.clear();
+  ctx.total = 0;
+  file_size_of(path, &ctx.total);
   ctx.missing.clear();
   ctx.next_absent.clear();
 }
@@ -1259,6 +1313,14 @@ ArchiverResult finish_open_result(HRESULT hr, const PasswordState &password, Vol
   if (volumes && !volumes->missing.empty()) {
     message = "missing volume: " + volumes->missing;
     return ARCHIVER_ERR_MISSING_VOLUME;
+  }
+  if (volumes && !volumes->next_absent.empty() && ends_with(basename_lower(volumes->archive_name), ".zip")) {
+    auto leaf = basename_lower(logical_name(volumes->next_absent));
+    auto dot = leaf.rfind('.');
+    if (dot != std::string::npos && z_number(leaf.substr(dot + 1))) {
+      message = "missing volume: " + volumes->next_absent;
+      return ARCHIVER_ERR_MISSING_VOLUME;
+    }
   }
   ArchiverResult result = from_open_hr(hr, password);
   if (result != ARCHIVER_OK) {
@@ -1615,6 +1677,8 @@ ArchiverResult open_kind(ArchiverArchive *archive, Kind kind, const std::string 
                    archive->message, 0, volumes);
 }
 
+uint32_t crc32_bytes(const unsigned char *data, size_t n, uint32_t crc);
+
 ArchiverResult open_numeric_volume(ArchiverArchive *archive, Kind kind, const std::string &path,
                                    PasswordState &password);
 
@@ -1707,7 +1771,7 @@ bool guid_for_kind(EngineLib &lib, Kind kind, const std::string &path, uint64_t 
 }
 
 Kind kind_from_signature(const unsigned char *sig, size_t n) {
-  if (n >= 4 && is_zip_local(sig)) return Kind::Zip;
+  if (n >= 4 && (is_zip_local(sig) || read_u32(sig) == 0x08074b50 || read_u32(sig) == 0x30304b50)) return Kind::Zip;
   if (n >= 6 && is_7z_sig(sig)) return Kind::SevenZ;
   if (n >= 7 && is_rar_sig(sig)) return Kind::Rar;
   return Kind::Unsupported;
@@ -1721,6 +1785,12 @@ ArchiverResult open_numeric_volume(ArchiverArchive *archive, Kind kind, const st
     return ARCHIVER_ERR_ENGINE;
   }
   fill_volume_context(archive->volumes, path);
+  auto &vol = archive->volumes;
+  const auto dot = vol.archive_name.rfind('.');
+  if (dot != std::string::npos && z_number(basename_lower(vol.archive_name).substr(dot + 1))) {
+    vol.raw_z = true;
+    vol.archive_name.replace(dot, std::string::npos, ".001");
+  }
   CMyComPtr<IInArchive> split;
   CMyComPtr<IInStream> split_stream;
   ArchiverResult opened = open_with(archive->engine, split_id, path, password, split, split_stream,
@@ -1757,7 +1827,7 @@ ArchiverResult open_numeric_volume(ArchiverArchive *archive, Kind kind, const st
   }
   CMyComPtr<IInStream> sub;
   sub.Attach(raw_sub);
-  unsigned char sig[8];
+  unsigned char sig[32];
   memset(sig, 0, sizeof(sig));
   size_t got = 0;
   if (sub->Seek(0, 0, nullptr) != S_OK) {
@@ -1775,8 +1845,9 @@ ArchiverResult open_numeric_volume(ArchiverArchive *archive, Kind kind, const st
   Kind inner = kind_from_signature(sig, got);
   // Volume names locate siblings; the concatenated bytes select the format.
   if (inner == Kind::Unsupported) inner = kind;
+  archive->resolved = inner;
   GUID inner_id;
-  std::string saved_absent = archive->volumes.next_absent;
+  const std::string &saved_absent = archive->volumes.next_absent;
   bool have_handler = false;
   if (inner == Kind::Rar) {
     bool rar5 = got >= 8 && is_rar_sig(sig) && sig[6] == 1;
@@ -1792,14 +1863,36 @@ ArchiverResult open_numeric_volume(ArchiverArchive *archive, Kind kind, const st
   CMyComPtr<IInArchive> inner_archive;
   ArchiverResult inner_open =
       open_on_stream(archive->engine, inner_id, sub, password, inner_archive, archive->message);
+  if (inner_open == ARCHIVER_ERR_PASSWORD_REQUIRED) {
+    archive->owner_archive = split;
+    archive->owner_stream = split_stream;
+    archive->stream = sub;
+    return inner_open;
+  }
   if (inner_open != ARCHIVER_OK) {
     split->Close();
-    if (!saved_absent.empty() && inner_open != ARCHIVER_ERR_PASSWORD &&
+    const bool truncated = got == 32 && is_7z_sig(sig) && vol.total >= 32 &&
+        crc32_bytes(sig + 12, 20, 0) == read_u32(sig + 8) &&
+        (read_u64(sig + 12) > vol.total - 32 ||
+         read_u64(sig + 20) > vol.total - 32 - read_u64(sig + 12));
+    if (truncated && !saved_absent.empty() && inner_open != ARCHIVER_ERR_PASSWORD &&
         inner_open != ARCHIVER_ERR_PASSWORD_REQUIRED) {
       archive->message = "missing volume: " + saved_absent;
       return ARCHIVER_ERR_MISSING_VOLUME;
     }
     return inner_open;
+  }
+  if (inner == Kind::Zip && !saved_absent.empty()) {
+    PROPVARIANT errors{};
+    inner_archive->GetArchiveProperty(kpidErrorFlags, &errors);
+    bool incomplete = (prop_u64(errors) & kpv_ErrorFlags_UnexpectedEnd) != 0;
+    prop_clear(&errors);
+    if (incomplete) {
+      inner_archive->Close();
+      split->Close();
+      archive->message = "missing volume: " + saved_absent;
+      return ARCHIVER_ERR_MISSING_VOLUME;
+    }
   }
   archive->owner_archive = split;
   archive->owner_stream = split_stream;
@@ -1824,6 +1917,8 @@ ArchiverResult try_listed_archive(ArchiverArchive *archive, Kind kind, const std
   if (!guid_for_kind(archive->engine, kind, path, offset, clsid, archive->message)) {
     return ARCHIVER_ERR_ENGINE;
   }
+  archive->resolved = kind;
+  archive->offset = offset;
   ArchiverResult opened = open_with(archive->engine, clsid, path, password, archive->archive,
                                      archive->stream, archive->message, offset);
   if (opened != ARCHIVER_OK) return opened;
@@ -1831,6 +1926,7 @@ ArchiverResult try_listed_archive(ArchiverArchive *archive, Kind kind, const std
   std::string message;
   ArchiverResult listed = read_entries(archive->archive, probe, message);
   if (listed == ARCHIVER_OK) {
+    archive->entries = std::move(probe);
     archive->message.clear();
     return ARCHIVER_OK;
   }
@@ -1859,6 +1955,14 @@ void remember_hit(std::vector<SliceHit> &hits, Kind kind, uint64_t offset, size_
 /* [ZIP64 end record][ZIP64 locator][classic EOCD]. The ZIP64 record ends
    exactly where the locator starts. Its cd_size/cd_offset are relative to the
    start of the ZIP, so the start is record_pos - cd_size - cd_offset. */
+bool zip_marker(const std::string &path, uint64_t pos) {
+  unsigned char h[4];
+  size_t n = 0;
+  if (!read_at(path, pos, h, 4, &n) || n != 4) return false;
+  return is_zip_local(h) || read_u32(h) == 0x02014b50 || read_u32(h) == 0x06054b50 ||
+         read_u32(h) == 0x08074b50;
+}
+
 bool zip64_start_from_locator(const std::string &path, uint64_t locator_pos, uint64_t *start) {
   const uint64_t window = 1ull << 20;
   uint64_t begin = locator_pos > window ? locator_pos - window : 0;
@@ -1867,7 +1971,7 @@ bool zip64_start_from_locator(const std::string &path, uint64_t locator_pos, uin
   std::vector<unsigned char> buf(len);
   size_t got = 0;
   if (!read_at(path, begin, buf.data(), len, &got) || got < 56) return false;
-  for (size_t i = got - 4 + 1; i-- > 0;) {
+  for (size_t i = got - 56 + 1; i-- > 0;) {
     if (!(buf[i] == 'P' && buf[i + 1] == 'K' && buf[i + 2] == 6 && buf[i + 3] == 6)) continue;
     uint64_t record_size = read_u64(buf.data() + i + 4);
     if (record_size < 44 || record_size > len) continue;
@@ -1877,7 +1981,7 @@ bool zip64_start_from_locator(const std::string &path, uint64_t locator_pos, uin
     uint64_t record_pos = begin + i;
     if (record_pos < cd_size || record_pos - cd_size < cd_off) continue;
     uint64_t origin = record_pos - cd_size - cd_off;
-    if (origin < locator_pos) {
+    if (origin < locator_pos && zip_marker(path, origin + cd_off)) {
       *start = origin;
       return true;
     }
@@ -1919,7 +2023,8 @@ bool zip_start_from_eocd(const std::string &path, uint64_t file_size, uint64_t *
                               static_cast<int64_t>(cd_off);
             if (classic >= 0) {
               origin = static_cast<uint64_t>(classic);
-              have_origin = true;
+              have_origin = cd_size >= 46 && zip_marker(path, origin + cd_off) &&
+                            (origin == 0 || zip_marker(path, origin));
             }
           }
         }
@@ -1936,8 +2041,8 @@ bool zip_start_from_eocd(const std::string &path, uint64_t file_size, uint64_t *
 
 void scan_appended_signatures(const std::string &path, uint64_t begin, uint64_t file_size,
                               std::vector<SliceHit> &jpeg, std::vector<SliceHit> &tail) {
-  const uint64_t overlap = 16;
-  std::vector<unsigned char> buf(1u << 20);
+  const uint64_t overlap = 32;
+  std::vector<unsigned char> buf(static_cast<size_t>(std::min<uint64_t>(1u << 20, file_size - begin)));
   uint64_t pos = begin;
   while (pos < file_size) {
     size_t want = buf.size();
@@ -1950,6 +2055,9 @@ void scan_appended_signatures(const std::string &path, uint64_t begin, uint64_t 
       const unsigned char *p = buf.data() + i;
       if (is_7z_sig(p)) remember_hit(tail, Kind::SevenZ, off, 64);
       else if (i + 7 <= got && is_rar_sig(p)) remember_hit(tail, Kind::Rar, off, 64);
+      else if (i + 30 <= got && is_zip_local(p) && read_u16(p + 4) <= 63 &&
+               read_u16(p + 26) && 30ull + read_u16(p + 26) + read_u16(p + 28) <= file_size - off)
+        remember_hit(tail, Kind::Zip, off, 64);
       if (p[0] == 0xFF && p[1] == 0xD9) {
         const unsigned char *next = p + 2;
         uint64_t after = off + 2;
@@ -1970,10 +2078,10 @@ void scan_appended_signatures(const std::string &path, uint64_t begin, uint64_t 
    Scan the beginning of the file as well as the tail; the stub is normally
    much smaller than this window. */
 void scan_stub_signatures(const std::string &path, uint64_t file_size, std::vector<SliceHit> &hits) {
-  constexpr uint64_t kStubWindow = 8ull << 20;
+  constexpr uint64_t kStubWindow = 16ull << 20;
   const uint64_t end = file_size < kStubWindow ? file_size : kStubWindow;
-  const uint64_t overlap = 16;
-  std::vector<unsigned char> buf(1u << 20);
+  const uint64_t overlap = 32;
+  std::vector<unsigned char> buf(static_cast<size_t>(std::min<uint64_t>(1u << 20, end)));
   uint64_t pos = 0;
   while (pos < end) {
     size_t want = buf.size();
@@ -1994,8 +2102,52 @@ void scan_stub_signatures(const std::string &path, uint64_t file_size, std::vect
   }
 }
 
+uint64_t media_end(const std::string &path, const unsigned char *head, uint64_t size) {
+  if (head[0] == 0xff && head[1] == 0xd8) {
+    std::vector<unsigned char> buf(1 << 18);
+    for (uint64_t pos = 2; pos < size;) {
+      size_t n = 0;
+      if (!read_at(path, pos, buf.data(), buf.size(), &n) || n < 2) break;
+      for (size_t i = 1; i < n; ++i)
+        if (buf[i - 1] == 0xff && buf[i] == 0xd9) {
+          unsigned char h[8];
+          size_t got = 0;
+          if (read_at(path, pos + i + 1, h, sizeof(h), &got) &&
+              kind_from_signature(h, got) != Kind::Unsupported) return pos + i + 1;
+        }
+      pos += n - 1;
+    }
+    return 0;
+  }
+  bool png = !memcmp(head, "\x89PNG\r\n\x1a\n", 8);
+  if (!png && memcmp(head + 4, "ftyp", 4)) return 0;
+  uint64_t pos = png ? 8 : 0;
+  auto be = [](const unsigned char *p) {
+    return (uint64_t(p[0]) << 24) | (uint64_t(p[1]) << 16) | (uint64_t(p[2]) << 8) | p[3];
+  };
+  for (unsigned i = 0; pos < size && i < 65536; ++i) {
+    unsigned char h[16];
+    size_t n = 0;
+    if (!read_at(path, pos, h, sizeof(h), &n) || n < 8 ||
+        kind_from_signature(h, n) != Kind::Unsupported) break;
+    uint64_t len = be(h);
+    if (png) len += 12;
+    else if (len == 1 && n == 16) {
+      len = (be(h + 8) << 32) | be(h + 12);
+      if (len < 16) break;
+    }
+    if (len < 8 || len > size - pos) break;
+    pos += len;
+    if (png && !memcmp(h + 4, "IEND", 4)) break;
+  }
+  return pos;
+}
+
 ArchiverResult open_disguised(ArchiverArchive *archive, const std::string &path, PasswordState &password,
-                              uint64_t scan_window) {
+                              uint64_t scan_window, const char *engine_path) {
+  auto ensure_engine = [&] {
+    return archive->engine.handle || load_engine(archive->engine, engine_path, archive->message);
+  };
   std::vector<SliceHit> hits;
   unsigned char head[8];
   memset(head, 0, sizeof(head));
@@ -2013,8 +2165,18 @@ ArchiverResult open_disguised(ArchiverArchive *archive, const std::string &path,
   uint64_t zip_at = 0;
   if (zip_start_from_eocd(path, file_size, &zip_at)) remember_hit(hits, Kind::Zip, zip_at);
 
-  const std::string base = basename_lower(path);
-  if (hits.empty() || hits[0].offset != 0) {
+  uint64_t boundary = media_end(path, head, file_size);
+  if (boundary && boundary < file_size && read_at(path, boundary, head, sizeof(head), &head_n)) {
+    auto candidate = kind_from_signature(head, head_n);
+    if (candidate != Kind::Unsupported) remember_hit(hits, candidate, boundary);
+  }
+  if (!hits.empty() && !ensure_engine()) return ARCHIVER_ERR_ENGINE;
+  const auto initial = hits.size();
+  for (const auto &hit : hits) {
+    auto r = try_listed_archive(archive, hit.kind, path, hit.offset, password);
+    if (r != ARCHIVER_ERR_FORMAT && r != ARCHIVER_ERR_UNSUPPORTED) return r;
+  }
+  {
     std::vector<SliceHit> stub;
     scan_stub_signatures(path, file_size, stub);
     for (const SliceHit &hit : stub) remember_hit(hits, hit.kind, hit.offset);
@@ -2022,9 +2184,8 @@ ArchiverResult open_disguised(ArchiverArchive *archive, const std::string &path,
 
   std::vector<SliceHit> jpeg;
   std::vector<SliceHit> tail;
-  /* Header hits are enough for a renamed file. Only a tail window is scanned
-     for an archive appended to a large media file. */
-  if (hits.empty() || hits[0].offset != 0) {
+  // A failed offset-zero candidate must not suppress either fallback window.
+  {
     const uint64_t scan_from = file_size > scan_window ? file_size - scan_window : 0;
     scan_appended_signatures(path, scan_from, file_size, jpeg, tail);
     for (const SliceHit &hit : jpeg) remember_hit(hits, hit.kind, hit.offset);
@@ -2035,7 +2196,9 @@ ArchiverResult open_disguised(ArchiverArchive *archive, const std::string &path,
     archive->message = "no archive in this file";
     return ARCHIVER_ERR_UNSUPPORTED;
   }
-  for (const SliceHit &hit : hits) {
+  if (!ensure_engine()) return ARCHIVER_ERR_ENGINE;
+  for (size_t idx = initial; idx < hits.size(); ++idx) {
+    const auto &hit = hits[idx];
     ArchiverResult result = try_listed_archive(archive, hit.kind, path, hit.offset, password);
     if (result == ARCHIVER_OK) return ARCHIVER_OK;
     if (result == ARCHIVER_ERR_PASSWORD_REQUIRED || result == ARCHIVER_ERR_PASSWORD ||
@@ -2048,22 +2211,36 @@ ArchiverResult open_disguised(ArchiverArchive *archive, const std::string &path,
 }
 
 std::string leading_volume(const std::string &path) {
-  std::string base = basename_lower(path);
-  size_t dot = base.rfind('.');
+  auto logical = logical_name(path);
+  auto suffix = path.substr(logical.size());
+  auto base = basename_lower(logical);
+  auto dot = base.rfind('.');
   if (dot == std::string::npos) return path;
-  std::string ext = base.substr(dot + 1);
-  if (ext.size() >= 2 && ext.size() <= 4 && all_digits(ext))
-    return path.substr(0, path.size() - ext.size()) + std::string(ext.size() - 1, '0') + "1";
-  if (ext.size() == 3 && all_digits(ext.substr(1))) {
-    if (ext[0] == 'r') return path.substr(0, path.size() - 3) + "rar";
-    if (ext[0] == 'z') return path.substr(0, path.size() - 3) + "zip";
+  auto ext = base.substr(dot + 1);
+  auto stem = logical.substr(0, logical.size() - ext.size());
+  if (z_number(ext)) {
+    auto final_zip = sibling(stem + "zip" + suffix);
+    if (regular_file_exists(final_zip)) return final_zip;
+    auto first = sibling(stem + "z01" + suffix);
+    unsigned char h[4] = {};
+    size_t n = 0;
+    if (read_at(first, 0, h, sizeof(h), &n) && n == 4 && read_u32(h) == 0x08074b50)
+      return final_zip;
+    return first;
   }
-  size_t part = base.rfind(".part");
-  if (part != std::string::npos && ends_with(base, ".rar")) {
-    std::string number = base.substr(part + 5, base.size() - part - 9);
-    if (all_digits(number)) {
-      size_t start = path.size() - base.size() + part + 5;
-      return path.substr(0, start) + std::string(number.size() - 1, '0') + "1" + path.substr(start + number.size());
+  if (ext.size() >= 2 && ext.size() <= 4 && all_digits(ext))
+    return sibling(stem + std::string(ext.size() - 1, '0') + "1" + suffix);
+  if (ext.size() == 3 && ext[0] >= 'r' && ext[0] <= 'y' && all_digits(ext.substr(1)))
+    return sibling(stem + "rar" + suffix);
+  auto part = base.rfind(".part");
+  if (ext == "rar" && part != std::string::npos && part + 5 < dot) {
+    auto digits = base.substr(part + 5, dot - part - 5);
+    if (all_digits(digits)) {
+      auto prefix = logical.substr(0, logical.size() - base.size() + part + 5);
+      for (size_t width = digits.size(); width; --width) {
+        auto first = sibling(prefix + std::string(width - 1, '0') + "1.rar" + suffix);
+        if (regular_file_exists(first) || width == 1) return first;
+      }
     }
   }
   return path;
@@ -2111,13 +2288,6 @@ Kind content_kind(const std::string &path) {
   if ((n >= 6 && !memcmp(h, "07070", 5)) || (n >= 2 &&
       ((h[0] == 0xC7 && h[1] == 0x71) || (h[0] == 0x71 && h[1] == 0xC7)))) return Kind::Cpio;
   if (n >= 262 && !memcmp(h + 257, "ustar", 5)) return Kind::Tar;
-  if (n >= 13 && h[0] < 225) {
-    const uint32_t dictionary = read_u32(h + 1);
-    const bool valid_dictionary = dictionary >= 4096 && dictionary <= (1u << 30) &&
-        (((dictionary & (dictionary - 1)) == 0) ||
-         (dictionary % 3 == 0 && ((dictionary / 3) & (dictionary / 3 - 1)) == 0));
-    if (valid_dictionary && (read_u64(h + 5) == UINT64_MAX || read_u64(h + 5) <= kWriteCap)) return Kind::Lzma;
-  }
   unsigned char marker[6]; size_t got = 0;
   if (read_at(path, 32768, marker, sizeof(marker), &got) && got == 6) {
     if (!memcmp(marker + 1, "CD001", 5)) return Kind::Iso;
@@ -2126,26 +2296,26 @@ Kind content_kind(const std::string &path) {
   uint64_t size = 0;
   if (file_size_of(path, &size) && size >= 512 &&
       read_at(path, size - 512, marker, 4, &got) && got == 4 && !memcmp(marker, "koly", 4)) return Kind::Dmg;
+  if (n >= 18 && h[0] < 225 && h[13] == 0 && h[0] % 9 + (h[0] / 9) % 5 <= 4) {
+    const uint32_t dictionary = read_u32(h + 1);
+    const bool valid_dictionary = dictionary >= 4096 && dictionary <= (1u << 30) &&
+        (((dictionary & (dictionary - 1)) == 0) ||
+         (dictionary % 3 == 0 && ((dictionary / 3) & (dictionary / 3 - 1)) == 0));
+    if (valid_dictionary && (read_u64(h + 5) == UINT64_MAX || read_u64(h + 5) <= kWriteCap)) return Kind::Lzma;
+  }
   return Kind::Unsupported;
-}
-
-bool carrier_header(const std::string &path) {
-  unsigned char h[16] = {}; size_t n = 0;
-  read_at(path, 0, h, sizeof(h), &n);
-  return (n >= 2 && ((h[0] == 'M' && h[1] == 'Z') || (h[0] == 0xFF && h[1] == 0xD8))) ||
-      (n >= 8 && (!memcmp(h, "\x89PNG\r\n\x1a\n", 8) || !memcmp(h + 4, "ftyp", 4))) ||
-      (n >= 4 && (!memcmp(h, "RIFF", 4) || !memcmp(h, "GIF8", 4) || read_u32(h) == 0xA3DF451Au));
 }
 
 ArchiverResult open_archive_impl(const char *input_path, const char *engine_path,
                                  const char *password, ArchiverArchive **out,
-                                 uint64_t scan_window) {
+                                 uint64_t scan_window, const LayerFiles *allowed = nullptr) {
   if (!out) return ARCHIVER_ERR_ARGUMENT;
   *out = nullptr;
   if (!input_path || !input_path[0]) return ARCHIVER_ERR_ARGUMENT;
   const std::string normalized = leading_volume(input_path);
   const char *archive_path = normalized.c_str();
-  if (normalized != input_path && !regular_file_exists(normalized)) {
+  if ((allowed && !allowed->count(fs::u8path(normalized).lexically_normal())) ||
+      (normalized != input_path && !regular_file_exists(normalized))) {
     auto *failed = new ArchiverArchive();
     failed->message = "missing volume: " + base_name_of(normalized);
     *out = failed;
@@ -2166,6 +2336,8 @@ ArchiverResult open_archive_impl(const char *input_path, const char *engine_path
 
   std::unique_ptr<ArchiverArchive> archive(new ArchiverArchive());
   archive->source_path = archive_path;
+  archive->volumes.allowed = allowed;
+  archive->resolved = kind;
   if (kind == Kind::Gzip || kind == Kind::Bzip2 || kind == Kind::Xz || kind == Kind::Zstd ||
       kind == Kind::Lzma || kind == Kind::Compress || kind == Kind::Lz4) {
     std::string name = archive_path;
@@ -2190,14 +2362,14 @@ ArchiverResult open_archive_impl(const char *input_path, const char *engine_path
   }
   fill_volume_context(archive->volumes, archive_path);
   PasswordState pw = password_from(password);
-  if (!load_engine(archive->engine, engine_path, archive->message)) {
+  if (!disguise && !load_engine(archive->engine, engine_path, archive->message)) {
     *out = archive.release();
     return ARCHIVER_ERR_ENGINE;
   }
 
   ArchiverResult result = ARCHIVER_OK;
   if (disguise) {
-    result = open_disguised(archive.get(), archive_path, pw, scan_window);
+    result = open_disguised(archive.get(), archive_path, pw, scan_window, engine_path);
   } else if (kind == Kind::TarGz || kind == Kind::TarBz2 || kind == Kind::TarXz || kind == Kind::TarZst) {
     result = open_kind(archive.get(), kind, archive_path, pw);
     if (result == ARCHIVER_OK) {
@@ -2243,11 +2415,19 @@ ArchiverResult open_archive_impl(const char *input_path, const char *engine_path
     result = open_kind(archive.get(), kind, archive_path, pw, &archive->volumes);
   }
 
+  if (archive->volumes.raw_z && archive->volumes.missing.empty() &&
+      (result == ARCHIVER_ERR_FORMAT || result == ARCHIVER_ERR_UNSUPPORTED ||
+       result == ARCHIVER_ERR_MISSING_VOLUME)) {
+    const auto stem = logical_name(normalized);
+    archive->message = "missing volume: " + base_name_of(stem.substr(0, stem.size() - 3)) +
+                       "zip" + archive->volumes.suffix;
+    result = ARCHIVER_ERR_MISSING_VOLUME;
+  }
   if (!disguise && (result == ARCHIVER_ERR_FORMAT || result == ARCHIVER_ERR_UNSUPPORTED)) {
     const ArchiverResult original = result;
     const std::string detail = archive->message;
     close_open_archive(archive.get());
-    result = open_disguised(archive.get(), archive_path, pw, scan_window);
+    result = open_disguised(archive.get(), archive_path, pw, scan_window, engine_path);
     if (result == ARCHIVER_ERR_UNSUPPORTED) { result = original; archive->message = detail; }
   }
 
@@ -2305,6 +2485,104 @@ ArchiverResult process_lz4(ArchiverArchive *archive, archiver::SafeDest::File *o
   return archiver::decode_lz4(input.get(), output, progress, user, archive->message);
 }
 
+// Some handlers use the system ANSI encoding for passwords regardless of
+// their filename code page. Keep the conversion local to this operation.
+#if defined(__APPLE__) || defined(__GLIBC__)
+struct LegacyZipReader {
+#ifdef __APPLE__
+  void *lib = dlopen("/usr/lib/libarchive.dylib", RTLD_LOCAL | RTLD_LAZY);
+  void *codec = dlopen("/usr/lib/libiconv.dylib", RTLD_LOCAL | RTLD_LAZY);
+#else
+  void *lib = dlopen("libarchive.so.13", RTLD_LOCAL | RTLD_LAZY);
+  void *codec = dlopen("libc.so.6", RTLD_LOCAL | RTLD_LAZY);
+#endif
+  ~LegacyZipReader() {
+    if (lib) dlclose(lib);
+    if (codec) dlclose(codec);
+  }
+
+  bool convert(std::string &input, std::string &output) const {
+    if (!codec) return false;
+    auto start = reinterpret_cast<decltype(&iconv_open)>(dlsym(codec, "iconv_open"));
+    auto recode = reinterpret_cast<decltype(&iconv)>(dlsym(codec, "iconv"));
+    auto finish = reinterpret_cast<decltype(&iconv_close)>(dlsym(codec, "iconv_close"));
+    if (!start || !recode || !finish) return false;
+    auto cd = start("GBK", "UTF-8");
+    if (cd == reinterpret_cast<iconv_t>(-1)) return false;
+    output.resize(input.size() * 2 + 8);
+    size_t left = input.size(), avail = output.size();
+    char *in = input.data(), *out = output.data();
+    bool ok = recode(cd, &in, &left, &out, &avail) == 0 && !left;
+    finish(cd);
+    output.resize(output.size() - avail);
+    return ok;
+  }
+};
+
+// Use only the byte-oriented decoder. Paths, limits, cancellation and commits
+// stay with the same checked extraction callback as the 7-Zip path.
+bool legacy_decode(ArchiverArchive *a, const char *password, IArchiveExtractCallback *callback) {
+  if (!password || a->offset || !a->volumes.used.empty() || a->owner_archive) return false;
+  static const LegacyZipReader reader;
+  if (!reader.lib) return false;
+  std::string input(password), bytes;
+  bool converted = reader.convert(input, bytes);
+  wipe_string(input);
+  if (!converted) { wipe_string(bytes); return false; }
+  struct archive;
+  struct archive_entry;
+  auto create = reinterpret_cast<archive *(*)()>(dlsym(reader.lib, "archive_read_new"));
+  auto release = reinterpret_cast<int (*)(archive *)>(dlsym(reader.lib, "archive_read_free"));
+  auto zip = reinterpret_cast<int (*)(archive *)>(dlsym(reader.lib, "archive_read_support_format_zip"));
+  auto key = reinterpret_cast<int (*)(archive *, const char *)>(dlsym(reader.lib, "archive_read_add_passphrase"));
+  auto open = reinterpret_cast<int (*)(archive *, const char *, size_t)>(dlsym(reader.lib, "archive_read_open_filename"));
+  auto next = reinterpret_cast<int (*)(archive *, archive_entry **)>(dlsym(reader.lib, "archive_read_next_header"));
+  auto read = reinterpret_cast<ssize_t (*)(archive *, void *, size_t)>(dlsym(reader.lib, "archive_read_data"));
+  auto name = reinterpret_cast<const char *(*)(archive_entry *)>(dlsym(reader.lib, "archive_entry_pathname"));
+  if (!create || !release || !zip || !key || !open || !next || !read || !name) {
+    wipe_string(bytes);
+    return false;
+  }
+  std::unique_ptr<archive, decltype(release)> owner(create(), release);
+  auto *ar = owner.get();
+  bool ready = ar && zip(ar) == 0 && key(ar, bytes.c_str()) == 0;
+  wipe_string(bytes);
+  if (!ready || open(ar, a->source_path.c_str(), 65536) != 0) return false;
+  archive_entry *entry = nullptr;
+  std::vector<unsigned char> buffer(65536);
+  uint64_t total = 0;
+  for (UInt32 i = 0; i < a->entries.size(); ++i) {
+    const auto &listed = a->entries[i];
+    if (next(ar, &entry) != 0 || !name(entry) || listed.is_symlink) return false;
+    std::string path(name(entry));
+    if (listed.is_dir && !path.empty() && path.back() == '/') path.pop_back();
+    if (path != listed.path) return false;
+    CMyComPtr<ISequentialOutStream> out;
+    if (callback && callback->GetStream(i, &out, NArchive::NExtract::NAskMode::kExtract) != S_OK)
+      return false;
+    uint64_t size = 0;
+    for (;;) {
+      ssize_t n = read(ar, buffer.data(), buffer.size());
+      if (n < 0) return false;
+      if (!n) break;
+      size += static_cast<uint64_t>(n);
+      total += static_cast<uint64_t>(n);
+      if (size > listed.size || total > kWriteCap) return false;
+      UInt32 done = 0;
+      if (out && (out->Write(buffer.data(), static_cast<UInt32>(n), &done) != S_OK ||
+                  done != static_cast<UInt32>(n))) return false;
+    }
+    if (size != listed.size) return false;
+    out.Release();
+    if (callback && callback->SetOperationResult(NArchive::NExtract::NOperationResult::kOK) != S_OK)
+      return false;
+  }
+  return next(ar, &entry) == 1;
+}
+#endif
+
+ArchiverResult probe_zip(ArchiverArchive *archive, PasswordState &pw, const char *password);
+
 ArchiverResult archiver_extract(ArchiverArchive *archive, const char *dest_dir, const char *password) {
   return archiver_extract_with_progress(archive, dest_dir, password, nullptr, nullptr);
 }
@@ -2338,6 +2616,12 @@ ArchiverResult archiver_extract_with_progress(
     archive->message = "password required";
     return ARCHIVER_ERR_PASSWORD_REQUIRED;
   }
+  if (encrypted && archive->resolved == Kind::Zip &&
+      std::any_of(pw.text.begin(), pw.text.end(), [](wchar_t c) { return c > 127; })) {
+    auto status = probe_zip(archive, pw, password);
+    if (status != ARCHIVER_OK) return status;
+    archive->message.clear();
+  }
   std::string error;
   std::unique_ptr<archiver::SafeDest> dest = archiver::SafeDest::open(dest_dir, error);
   if (!dest) {
@@ -2359,8 +2643,30 @@ ArchiverResult archiver_extract_with_progress(
   callback->ctx = &ctx;
   CMyComPtr<IArchiveExtractCallback> held(callback);
   UInt32 all = static_cast<UInt32>(-1);
+#if defined(__APPLE__) || defined(__GLIBC__)
+  if (encrypted && archive->legacy_zip) {
+    bool ok = legacy_decode(archive, password, held);
+    return from_extract(ok ? S_OK : E_FAIL, ctx, pw, encrypted);
+  }
+#endif
   HRESULT hr = archive->archive->Extract(nullptr, all, 0, held);
   return from_extract(hr, ctx, pw, encrypted);
+}
+
+class ProbeOutput Z7_final : public ISequentialOutStream, public CMyUnknownImp {
+  Z7_IFACES_IMP_UNK_1(ISequentialOutStream)
+ public:
+  UInt32 remaining = 256 * 1024;
+  bool *prefix_ok = nullptr;
+};
+
+Z7_COM7F_IMF(ProbeOutput::Write(const void *, UInt32 size, UInt32 *processed)) {
+  const UInt32 take = std::min(size, remaining);
+  if (processed) *processed = take;
+  remaining -= take;
+  if (remaining) return S_OK;
+  *prefix_ok = true;
+  return E_ABORT;
 }
 
 class ProbeCallback Z7_final : public IArchiveExtractCallback,
@@ -2370,6 +2676,8 @@ class ProbeCallback Z7_final : public IArchiveExtractCallback,
   Z7_IFACE_COM7_IMP(IProgress)
  public:
   PasswordState *password = nullptr;
+  bool bounded = true;
+  bool prefix_ok = false;
   bool wrong = false;
   bool data_error = false;
   bool failed = false;
@@ -2400,8 +2708,15 @@ Z7_COM7F_IMF(ProbeCallback::CryptoGetTextPassword(BSTR *passwordOut)) {
   return *passwordOut ? S_OK : E_OUTOFMEMORY;
 }
 Z7_COM7F_IMF(ProbeCallback::GetStream(UInt32 /*index*/, ISequentialOutStream **outStream,
-                                      Int32 /*askExtractMode*/)) {
-  if (outStream) *outStream = nullptr;
+                                      Int32 mode)) {
+  if (!outStream) return E_INVALIDARG;
+  *outStream = nullptr;
+  if (bounded && mode == NArchive::NExtract::NAskMode::kExtract) {
+    auto *sink = new ProbeOutput();
+    sink->prefix_ok = &prefix_ok;
+    CMyComPtr<ISequentialOutStream> stream(sink);
+    *outStream = stream.Detach();
+  }
   return S_OK;
 }
 
@@ -2430,14 +2745,22 @@ ArchiverResult probe_encrypted(IInArchive *archive, PasswordState &password, std
       const bool known = archive->GetProperty(i, kpidSize, &prop) == S_OK && prop.vt != VT_EMPTY;
       const uint64_t size = known ? prop_u64(prop) : UINT64_MAX;
       prop_clear(&prop);
-      if (!found || size < smallest) { index = i; found = true; smallest = size; }
+      if (!found || (size && (!smallest || size < smallest))) { index = i; found = true; smallest = size; }
     }
   }
   if (!found) return ARCHIVER_OK;
   ProbeCallback *callback = new ProbeCallback();
   callback->password = &password;
   CMyComPtr<IArchiveExtractCallback> held(callback);
-  HRESULT hr = archive->Extract(&index, 1, 1, held);
+  std::string method;
+  bool embedded = false;
+  read_string_prop(archive, index, kpidMethod, method, embedded);
+  // Stored 7zAES produces arbitrary bytes for every key. There is no
+  // verifier until the final CRC. ZipCrypto also has only a one-byte check.
+  callback->bounded = smallest > 256 * 1024 &&
+      method.find("Copy") == std::string::npos && method.find("ZipCrypto") == std::string::npos &&
+      !method.empty();
+  HRESULT hr = archive->Extract(&index, 1, callback->bounded ? 0 : 1, held);
   if (callback->wrong || callback->data_error ||
       (callback->failed && password.asked && password.provided)) {
     message = password.provided ? "password rejected" : "password required";
@@ -2447,7 +2770,7 @@ ArchiverResult probe_encrypted(IInArchive *archive, PasswordState &password, std
     message = "password required";
     return ARCHIVER_ERR_PASSWORD_REQUIRED;
   }
-  if (hr != S_OK && hr != E_ABORT) {
+  if (hr != S_OK && !(hr == E_ABORT && callback->prefix_ok)) {
     message = "not a supported archive";
     return ARCHIVER_ERR_FORMAT;
   }
@@ -2466,14 +2789,74 @@ void copy_message(char *buffer, uint32_t cap, const std::string &text) {
   buffer[n] = 0;
 }
 
-ArchiverResult archiver_open_with_passwords(const char *archive_path, const char *engine_path,
+// Code page handling varies between ZIP handlers. Never depend on a private ABI.
+bool zip_codepage(IInArchive *archive, UInt32 cp) {
+  CMyComPtr<ISetProperties> properties;
+  if (archive->QueryInterface(IID_ISetProperties, reinterpret_cast<void **>(&properties)) != S_OK ||
+      !properties) return false;
+  if (!cp) return properties->SetProperties(nullptr, nullptr, 0) == S_OK;
+  const wchar_t *name = L"mcp";
+  PROPVARIANT value{};
+  value.vt = VT_UI4;
+  value.ulVal = cp;
+  if (properties->SetProperties(&name, &value, 1) == S_OK) return true;
+  name = L"cp";
+  return properties->SetProperties(&name, &value, 1) == S_OK;
+}
+
+ArchiverResult probe_zip(ArchiverArchive *a, PasswordState &pw, const char *password) {
+  a->legacy_zip = false;
+  auto result = probe_encrypted(a->archive, pw, a->message);
+  if (result != ARCHIVER_ERR_PASSWORD || a->resolved != Kind::Zip ||
+      std::none_of(pw.text.begin(), pw.text.end(), [](wchar_t c) { return c > 127; })) return result;
+  if (zip_codepage(a->archive, 936)) {
+    result = probe_encrypted(a->archive, pw, a->message);
+    if (result == ARCHIVER_OK) return result;
+    zip_codepage(a->archive, 0);
+  }
+#if defined(__APPLE__) || defined(__GLIBC__)
+  if (legacy_decode(a, password, nullptr)) {
+    a->legacy_zip = true;
+    return ARCHIVER_OK;
+  }
+#elif defined(_WIN32)
+  // On non-Chinese Windows, represent GBK bytes using the local ANSI page.
+  BOOL substituted = FALSE;
+  int len = WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, pw.text.c_str(), -1,
+                                nullptr, 0, nullptr, &substituted);
+  if (len > 1 && !substituted && GetACP() != 936) {
+    std::string bytes(static_cast<size_t>(len), 0);
+    if (WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, pw.text.c_str(), -1,
+                            bytes.data(), len, nullptr, &substituted) && !substituted) {
+      std::wstring local(static_cast<size_t>(len), 0);
+      int n = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.data(), len - 1,
+                                  local.data(), len);
+      if (n > 0) {
+        local.resize(static_cast<size_t>(n));
+        pw.text.swap(local);
+        wipe_wide(local);
+        result = probe_encrypted(a->archive, pw, a->message);
+      }
+    }
+    wipe_string(bytes);
+  }
+  (void)password;
+#else
+  (void)password;
+#endif
+  return result;
+}
+
+ArchiverResult open_with_passwords_impl(const char *archive_path, const char *engine_path,
                                             const char *const *passwords, uint32_t password_count,
-                                            int32_t *matched_index, ArchiverArchive **out) {
+                                            int32_t *matched_index, ArchiverArchive **out,
+                                            const LayerFiles *allowed) {
   if (matched_index) *matched_index = -1;
   if (!out) return ARCHIVER_ERR_ARGUMENT;
   *out = nullptr;
   ArchiverArchive *opened = nullptr;
-  ArchiverResult result = archiver_open(archive_path, engine_path, nullptr, &opened);
+  ArchiverResult result = open_archive_impl(archive_path, engine_path, nullptr, &opened,
+                                            kDisguiseScanWindow, allowed);
   if (result == ARCHIVER_OK && opened && (opened->native_lz4 ||
       (opened->archive && !archive_has_encrypted_item(opened->archive)))) {
     *out = opened;
@@ -2484,58 +2867,45 @@ ArchiverResult archiver_open_with_passwords(const char *archive_path, const char
     *out = opened;
     return result;
   }
-  const bool encrypted_headers = result == ARCHIVER_ERR_PASSWORD_REQUIRED;
-  archiver_close(opened);
-  opened = nullptr;
-  if (!passwords || password_count == 0) {
-    result = archiver_open(archive_path, engine_path, nullptr, out);
-    if (result == ARCHIVER_OK && *out && (*out)->archive &&
-        archive_has_encrypted_item((*out)->archive)) {
-      (*out)->message = "password required";
-      return ARCHIVER_ERR_PASSWORD_REQUIRED;
-    }
-    return result;
-  }
-  for (uint32_t i = 0; i < password_count; ++i) {
+  const bool encrypted_headers = result != ARCHIVER_OK;
+  *out = opened;
+  if (!opened) return result;
+  for (uint32_t i = 0; passwords && i < password_count; ++i) {
     if (!passwords[i]) continue;
-    result = archiver_open(archive_path, engine_path, passwords[i], &opened);
-    if (result == ARCHIVER_ERR_PASSWORD || result == ARCHIVER_ERR_PASSWORD_REQUIRED) {
-      archiver_close(opened);
-      opened = nullptr;
-      continue;
-    }
-    if (result != ARCHIVER_OK) {
-      *out = opened;
-      return result;
-    }
     PasswordState pw = password_from(passwords[i]);
-    std::string message;
-    // Successful header decryption already verifies this candidate. For ZIP
-    // and other visible-header formats, test the smallest encrypted item.
-    ArchiverResult probed = encrypted_headers ? ARCHIVER_OK : probe_encrypted(opened->archive, pw, message);
-    if (probed == ARCHIVER_ERR_PASSWORD || probed == ARCHIVER_ERR_PASSWORD_REQUIRED) {
-      archiver_close(opened);
-      opened = nullptr;
-      continue;
+    opened->message.clear();
+    if (encrypted_headers) {
+      GUID clsid;
+      if (!guid_for_kind(opened->engine, opened->resolved, opened->source_path, opened->offset,
+                         clsid, opened->message)) return ARCHIVER_ERR_ENGINE;
+      if (opened->owner_archive) {
+        result = open_on_stream(opened->engine, clsid, opened->stream, pw, opened->archive, opened->message);
+      } else {
+        fill_volume_context(opened->volumes, opened->source_path);
+        result = open_with(opened->engine, clsid, opened->source_path, pw, opened->archive,
+                           opened->stream, opened->message, opened->offset, &opened->volumes);
+      }
+      if (result == ARCHIVER_OK)
+        result = read_entries(opened->archive, opened->entries, opened->message, opened->fallback_name);
+    } else {
+      result = probe_zip(opened, pw, passwords[i]);
     }
-    if (probed != ARCHIVER_OK) {
-      if (!message.empty()) opened->message = message;
-      *out = opened;
-      return probed;
+    if (result == ARCHIVER_ERR_PASSWORD || result == ARCHIVER_ERR_PASSWORD_REQUIRED) continue;
+    if (result == ARCHIVER_OK) {
+      opened->message.clear();
+      if (matched_index) *matched_index = static_cast<int32_t>(i);
     }
-    archiver_close(opened);
-    opened = nullptr;
-    result = archiver_open(archive_path, engine_path, passwords[i], &opened);
-    if (matched_index && result == ARCHIVER_OK) *matched_index = static_cast<int32_t>(i);
-    *out = opened;
     return result;
   }
-  result = archiver_open(archive_path, engine_path, nullptr, out);
-  if (result == ARCHIVER_OK && *out && (*out)->archive && archive_has_encrypted_item((*out)->archive)) {
-    (*out)->message = "password required";
-    return ARCHIVER_ERR_PASSWORD_REQUIRED;
-  }
-  return result;
+  opened->message = "password required";
+  return ARCHIVER_ERR_PASSWORD_REQUIRED;
+}
+
+ArchiverResult archiver_open_with_passwords(const char *archive_path, const char *engine_path,
+                                            const char *const *passwords, uint32_t password_count,
+                                            int32_t *matched_index, ArchiverArchive **out) {
+  return open_with_passwords_impl(archive_path, engine_path, passwords, password_count,
+                                  matched_index, out, nullptr);
 }
 
 ArchiverResult archiver_test(ArchiverArchive *archive, const char *password) {
@@ -2552,6 +2922,11 @@ ArchiverResult archiver_test(ArchiverArchive *archive, const char *password) {
     archive->message = "password required";
     return ARCHIVER_ERR_PASSWORD_REQUIRED;
   }
+  if (encrypted && archive->resolved == Kind::Zip &&
+      std::any_of(pw.text.begin(), pw.text.end(), [](wchar_t c) { return c > 127; })) {
+    auto status = probe_zip(archive, pw, password);
+    if (status != ARCHIVER_OK || archive->legacy_zip) return status;
+  }
   ExtractCtx ctx;
   ctx.password = &pw;
   ctx.message = &archive->message;
@@ -2565,16 +2940,15 @@ ArchiverResult archiver_test(ArchiverArchive *archive, const char *password) {
 }
 
 uint32_t crc32_bytes(const unsigned char *data, size_t n, uint32_t crc) {
-  static uint32_t table[256];
-  static bool ready = false;
-  if (!ready) {
+  static const auto table = [] {
+    std::array<uint32_t, 256> values{};
     for (uint32_t i = 0; i < 256; ++i) {
       uint32_t c = i;
       for (int bit = 0; bit < 8; ++bit) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-      table[i] = c;
+      values[i] = c;
     }
-    ready = true;
-  }
+    return values;
+  }();
   crc = ~crc;
   for (size_t i = 0; i < n; ++i) crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
   return ~crc;
@@ -2744,30 +3118,54 @@ bool preserve_container(const std::string &path, const ArchiverArchive *archive)
   return false;
 }
 
-bool delete_file_at(const std::string &path) {
-#if defined(_WIN32)
-  std::wstring wide = utf8_to_wide(path.c_str());
-  return ::DeleteFileW(wide.c_str()) != 0;
-#else
-  return ::unlink(path.c_str()) == 0;
-#endif
-}
-
-// Non-leading volumes are supplied to the handler by the first volume.
-bool continuation_volume(const std::string &path) {
-  std::string base = basename_lower(path);
-  size_t dot = base.rfind('.');
-  std::string ext = dot == std::string::npos ? "" : base.substr(dot + 1);
-  if (all_digits(ext) && ext.size() >= 2 && ext.size() <= 4)
-    return strtoul(ext.c_str(), nullptr, 10) != 1;
-  if (ext.size() == 3 && (ext[0] == 'r' || ext[0] == 'z') && all_digits(ext.substr(1)))
-    return true;
-  size_t part = base.rfind(".part");
-  if (part != std::string::npos && ends_with(base, ".rar")) {
-    std::string number = base.substr(part + 5, base.size() - part - 9);
-    if (all_digits(number)) return strtoul(number.c_str(), nullptr, 10) != 1;
+// Only remove files this layer produced and the handler actually opened.
+bool publish_nested(const fs::path &stage, const fs::path &source, bool separate,
+                    const std::set<fs::path> &remove) {
+  std::error_code ec;
+  auto parent = stage.parent_path();
+  std::vector<fs::path> children;
+  fs::directory_iterator it(stage, ec);
+  for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+    auto child = it->path();
+    auto target = parent / child.filename();
+    children.push_back(child);
+    if (fs::symlink_status(target, ec).type() != fs::file_type::not_found &&
+        !remove.count(target)) separate = true;
+    if (ec == std::errc::no_such_file_or_directory) ec.clear();
   }
-  return false;
+  if (ec) return false;
+  if (separate) {
+    auto folder = source;
+    folder += ".unpacked";
+    auto target = folder;
+    for (unsigned i = 2; fs::symlink_status(target, ec).type() != fs::file_type::not_found; ++i) {
+      if (ec || i > 10000) return false;
+      target = folder;
+      target += "." + std::to_string(i);
+    }
+    fs::rename(stage, target, ec);
+    if (ec) return false;
+  } else {
+    for (const auto &child : children) {
+      auto target = parent / child.filename();
+      if (remove.count(target)) continue;
+      fs::rename(child, target, ec);
+      if (ec) return false;
+    }
+  }
+  for (const auto &item : remove) {
+    if (!fs::remove(item, ec)) return false;
+  }
+  if (!separate) {
+    for (const auto &child : children) {
+      auto target = parent / child.filename();
+      if (!remove.count(target)) continue;
+      fs::rename(child, target, ec);
+      if (ec) return false;
+    }
+    return fs::remove(stage, ec);
+  }
+  return true;
 }
 
 struct NestedProgress {
@@ -2789,7 +3187,9 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
                               const char *const *passwords, uint32_t password_count,
                               const char *chosen, NestedBudget &budget, ArchiverProgressCallback progress,
                               void *progress_user, std::string &message,
-                              const ArchiverNestedOptions *options = nullptr) {
+                              const ArchiverNestedOptions *options = nullptr,
+                              std::vector<std::string> *consumed = nullptr,
+                              const LayerFiles *allowed = nullptr) {
   message.clear();
   const uint32_t depth_limit = options ? options->max_depth : kNestedDepthLimit;
   const uint64_t byte_limit = options ? (options->max_output_bytes ? options->max_output_bytes : kWriteCap)
@@ -2804,8 +3204,8 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
   std::vector<const char *> candidates;
   for (uint32_t i = 0; passwords && i < password_count; ++i) candidates.push_back(passwords[i]);
   for (const auto &item : budget.secrets) candidates.push_back(item.c_str());
-  ArchiverResult opened = archiver_open_with_passwords(
-      path.c_str(), engine, candidates.data(), static_cast<uint32_t>(candidates.size()), &matched, &archive);
+  ArchiverResult opened = open_with_passwords_impl(
+      path.c_str(), engine, candidates.data(), static_cast<uint32_t>(candidates.size()), &matched, &archive, allowed);
   std::string entered;
   bool rejected = false;
   while ((opened == ARCHIVER_ERR_PASSWORD_REQUIRED || opened == ARCHIVER_ERR_PASSWORD) &&
@@ -2823,7 +3223,7 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
     entered = buffer;
     wipe_bytes(buffer, sizeof(buffer));
     const char *view = entered.c_str();
-    opened = archiver_open_with_passwords(path.c_str(), engine, &view, 1, &matched, &archive);
+    opened = open_with_passwords_impl(path.c_str(), engine, &view, 1, &matched, &archive, allowed);
     rejected = true;
   }
   // Own every handle on every exit, including cancellation and limits.
@@ -2848,8 +3248,8 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
   if (budget.bytes > byte_limit - declared) {
     message = "output byte limit"; wipe_string(entered); return ARCHIVER_ERR_LIMIT;
   }
-  uint64_t packed = 0;
-  file_size_of(archive->source_path, &packed);
+  uint64_t packed = archive->volumes.total;
+  if (!packed) file_size_of(archive->source_path, &packed);
   if (declared >= kNestedRatioFloor && packed > 0 && declared / packed > kNestedRatioLimit) {
     message = "compression ratio limit"; wipe_string(entered); return ARCHIVER_ERR_LIMIT;
   }
@@ -2871,6 +3271,7 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
     message = reporting.exceeded ? "output byte limit" : archive->message;
     return reporting.exceeded ? ARCHIVER_ERR_LIMIT : extracted;
   }
+  if (consumed) *consumed = archive->volumes.used;
   held.reset();
   budget.record("extracted: " + path);
   ++budget.depth;
@@ -2878,27 +3279,28 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
   if (options && static_cast<uint32_t>(budget.depth) >= depth_limit) return ARCHIVER_OK;
 
   std::vector<std::string> archives;
+  std::set<fs::path> produced;
+  std::set<std::string> missing;
+  std::map<fs::path, size_t> branches;
+  for (const auto &entry : entries)
+    if (!entry.is_dir && !entry.is_symlink)
+      produced.insert(fs::u8path(join_dir(dest, entry.path)).lexically_normal());
   // Inspect only this layer's extracted entries. Never unpack unrelated files
   // already present in the destination or traverse extracted symbolic links.
   for (const auto &entry : entries) {
     const std::string &rel = entry.path;
     if (entry.is_dir || entry.is_symlink) continue;
-    if (continuation_volume(rel)) {
-      const std::string first = leading_volume(rel);
-      const bool present = std::any_of(entries.begin(), entries.end(), [&](const ListedEntry &item) {
-        return !item.is_dir && !item.is_symlink && item.path == first;
-      });
-      if (present) continue;
-      archives.push_back(rel);
+    const std::string full = join_dir(dest, rel);
+    auto first = leading_volume(full);
+    if (fs::u8path(first).lexically_normal() != fs::u8path(full).lexically_normal()) {
+      if (produced.count(fs::u8path(first).lexically_normal())) continue;
+      if (missing.insert(first).second) archives.push_back(rel);
       continue;
     }
-    const std::string full = join_dir(dest, rel);
-    const Kind hint = classify(rel), detected = content_kind(full);
-    if (hint == Kind::Unsupported && detected == Kind::Unsupported &&
-        !is_disguise_carrier(rel) && !carrier_header(full)) continue;
+    const Kind hint = classify(rel);
     if (progress && progress(0, 0, progress_user)) return ARCHIVER_ERR_CANCELLED;
     ArchiverArchive *inner = nullptr;
-    ArchiverResult trial = open_archive_impl(full.c_str(), engine, nullptr, &inner, kDisguiseScanWindow);
+    ArchiverResult trial = open_archive_impl(full.c_str(), engine, nullptr, &inner, kDisguiseScanWindow, &produced);
     bool is_archive = trial == ARCHIVER_OK || trial == ARCHIVER_ERR_PASSWORD_REQUIRED ||
                       trial == ARCHIVER_ERR_PASSWORD || trial == ARCHIVER_ERR_MISSING_VOLUME;
     if (trial == ARCHIVER_ERR_PATH || trial == ARCHIVER_ERR_ENGINE) {
@@ -2912,9 +3314,10 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
       continue;
     }
     archiver_close(inner);
-    if (is_archive || hint != Kind::Unsupported || detected != Kind::Unsupported) archives.push_back(rel);
+    if (is_archive || hint != Kind::Unsupported) archives.push_back(rel);
   }
   if (archives.empty()) return ARCHIVER_OK;
+  for (const auto &rel : archives) ++branches[fs::u8path(rel).parent_path()];
   int decision = archives.size() == 1 ? 0 : -4;
   if (options && options->all_branches) decision = -3;
   if (options && options->choose) {
@@ -2936,20 +3339,38 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
   size_t completed_branches = 0;
   for (size_t i = 0; i < archives.size(); ++i) {
     if (decision != -3 && static_cast<size_t>(decision) != i) continue;
-    std::string next_dest = dest;
-    if (archives.size() > 1) {
-      std::string error;
-      auto safe = archiver::SafeDest::open(dest, error);
-      std::string folder = archives[i] + ".unpacked";
-      if (!safe || !safe->mkdir_entry(folder, error)) {
-        message = "could not create branch output directory";
+    const auto full = join_dir(dest, archives[i]);
+    const auto source = fs::u8path(full).lexically_normal();
+    const auto parent = source.parent_path();
+    std::error_code ec;
+    fs::path stage;
+    for (unsigned n = 1; ; ++n) {
+      stage = parent / (".milkzip_stage_" + std::to_string(n));
+      if (fs::create_directory(stage, ec)) break;
+      if ((ec && ec != std::errc::file_exists) || n >= 10000) {
+        message = "could not create staging directory";
         return ARCHIVER_ERR_IO;
       }
-      next_dest = join_dir(dest, folder);
     }
-    std::string full = join_dir(dest, archives[i]);
-    ArchiverResult deeper = nested_extract(full, engine, next_dest, passwords, password_count,
-        nullptr, budget, progress, progress_user, message, options);
+    std::vector<std::string> used;
+    ArchiverResult deeper = nested_extract(full, engine, stage.u8string(), passwords, password_count,
+        nullptr, budget, progress, progress_user, message, options, &used, &produced);
+    if (deeper == ARCHIVER_OK || deeper == ARCHIVER_ERR_PARTIAL) {
+      std::set<fs::path> cleanup;
+      if (deeper == ARCHIVER_OK && (!options || !options->keep_intermediate)) {
+        cleanup.insert(source);
+        for (const auto &part : used) {
+          auto file = fs::u8path(part).lexically_normal();
+          if (produced.count(file)) cleanup.insert(file);
+        }
+      }
+      if (!publish_nested(stage, source, branches[fs::u8path(archives[i]).parent_path()] > 1, cleanup)) {
+        message = "could not publish nested output: " + stage.u8string();
+        return ARCHIVER_ERR_IO;
+      }
+    } else {
+      fs::remove_all(stage, ec);
+    }
     if (deeper != ARCHIVER_OK) {
       budget.record("failed [" + std::string(archiver_result_string(deeper)) + "]: " + archives[i] + ": " + message);
       if (decision != -3 || deeper == ARCHIVER_ERR_CANCELLED || deeper == ARCHIVER_ERR_LIMIT ||
@@ -2959,9 +3380,6 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
       continue;
     }
     ++completed_branches;
-    // Keep all volume parts together; never leave a broken set by deleting only .001.
-    if ((!options || !options->keep_intermediate) && split_kind(basename_lower(full)) == Kind::Unsupported)
-      delete_file_at(full);
   }
   if (first_error != ARCHIVER_OK) {
     return completed_branches || partial_branch ? ARCHIVER_ERR_PARTIAL : first_error;

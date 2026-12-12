@@ -54,6 +54,79 @@
 #include <functional>
 #include <cstring>
 
+#include <QDesktopServices>
+#include <QScrollArea>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QShortcut>
+#include <QRegularExpression>
+
+namespace {
+QIcon commandIcon(const QString &name) {
+  QPixmap pix(48, 48);
+  pix.setDevicePixelRatio(2);
+  pix.fill(Qt::transparent);
+  QPainter p(&pix);
+  p.setRenderHint(QPainter::Antialiasing);
+  const QColor blue("#2563EB");
+  p.setPen(QPen(name == "extractButton" ? QColor(Qt::white) : blue, 1.8,
+                Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+  auto line = [&](QPolygonF points) { p.drawPolyline(points); };
+  if (name == "dir" || name == "openButton") {
+    p.setBrush(QColor("#DBEAFE"));
+    p.drawPolygon(QPolygonF{{2,5},{9,5},{12,8},{22,8},{22,20},{2,20}});
+    p.drawLine(3,11,21,11);
+  } else if (name == "package") {
+    p.setBrush(QColor("#FEF3C7"));
+    p.setPen(QPen(QColor("#D97706"), 1.8));
+    p.drawRoundedRect(3,4,18,16,3,3);
+    p.drawLine(3,9,21,9);
+    p.setPen(QPen(blue,3));
+    p.drawLine(12,5,12,14);
+  } else if (name == "file") {
+    line({{15,3},{5,3},{5,21},{19,21},{19,7},{15,3},{15,8},{19,8}});
+    p.drawLine(9,13,15,13);
+    p.drawLine(9,17,13,17);
+  } else if (name == "media") {
+    p.setPen(QPen(QColor("#15803D"),1.8));
+    p.drawRoundedRect(2,4,20,16,3,3);
+    line({{3,17},{9,11},{16,19}});
+    p.drawEllipse(14,8,3,3);
+  } else if (name == "addButton") {
+    p.drawRoundedRect(3,3,18,18,4,4);
+    p.drawLine(7,12,17,12);
+    p.drawLine(12,7,12,17);
+  } else if (name == "extractButton") {
+    line({{3,15},{3,20},{21,20},{21,15}});
+    p.drawLine(12,3,12,15);
+    line({{7,10},{12,15},{17,10}});
+  } else if (name == "quickExtractButton") {
+    p.setBrush(QColor("#DBEAFE"));
+    p.drawPolygon(QPolygonF{{14,2},{4,14},{11,14},{10,22},{20,10},{13,10}});
+  } else if (name == "passwordButton") {
+    p.drawRoundedRect(4,10,16,11,3,3);
+    p.drawArc(7,2,10,16,0,180*16);
+    p.drawLine(12,14,12,17);
+  } else {
+    p.drawEllipse(3,3,18,18);
+    if (name == "testButton") line({{7,12},{11,16},{17,9}});
+    else { p.drawPoint(12,8); p.drawLine(12,12,12,16); }
+  }
+  return QIcon(pix);
+}
+
+QIcon entryIcon(const QString &name, bool archive) {
+  static const auto media = commandIcon("media");
+  static const auto package = commandIcon("package");
+  static const auto file = commandIcon("file");
+  static const QRegularExpression image("(?i)[.](mp4|mov|m4v|jpe?g|png|webp|gif|bmp|avi|mkv|webm)$");
+  static const QRegularExpression disguised("(?i)[.](zip|rar|7z|[0-9]{3,4}|[r-z][0-9]{2})[.]");
+  if (disguised.match(name).hasMatch()) return package;
+  if (image.match(name).hasMatch()) return media;
+  return archive ? package : file;
+}
+}
+
 struct DesktopSecret {
   QByteArray bytes;
   ~DesktopSecret() {
@@ -81,6 +154,7 @@ struct ArchiveRow {
   bool symlink = false;
   bool parent = false;
   bool archive = false;
+  QIcon icon;
   bool hasPacked = false;
 };
 
@@ -89,8 +163,8 @@ class ArchiveModel final : public QAbstractTableModel {
   explicit ArchiveModel(QObject *parent) : QAbstractTableModel(parent) {
     // data() runs for every visible cell on every repaint. Keep the
     // style lookups and locale out of that path.
-    fileIcon_ = QApplication::style()->standardIcon(QStyle::SP_FileIcon);
-    dirIcon_ = QApplication::style()->standardIcon(QStyle::SP_DirIcon);
+
+    dirIcon_ = commandIcon("dir");
     upIcon_ = QApplication::style()->standardIcon(QStyle::SP_ArrowUp);
   }
   int rowCount(const QModelIndex &parent = {}) const override {
@@ -115,7 +189,7 @@ class ArchiveModel final : public QAbstractTableModel {
       return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
     if (role == Qt::ToolTipRole) return row.path;
     if (role == Qt::DecorationRole && index.column() == 0)
-      return row.parent ? upIcon_ : row.directory ? dirIcon_ : fileIcon_;
+      return row.parent ? upIcon_ : row.directory ? dirIcon_ : row.icon;
     if (role != Qt::DisplayRole) return {};
     if (index.column() == 0) return row.name;
     if (index.column() == 1) {
@@ -141,15 +215,27 @@ class ArchiveModel final : public QAbstractTableModel {
   void setRows(QVector<ArchiveRow> rows) {
     beginResetModel();
     modifiedText_.clear();
+    for (auto &entry : rows)
+      if (!entry.directory) entry.icon = entryIcon(entry.name, entry.archive);
     rows_ = std::move(rows);
-    sortRows();
+    sortRows(rows_);
+    all_ = rows_;
+    endResetModel();
+  }
+  void filter(const QString &text) {
+    beginResetModel();
+    rows_.clear();
+    for (const auto &entry : std::as_const(all_))
+      if (entry.name.contains(text, Qt::CaseInsensitive)) rows_.append(entry);
     endResetModel();
   }
   void sort(int column, Qt::SortOrder order) override {
     beginResetModel();
     sortColumn_ = column;
     sortOrder_ = order;
-    sortRows();
+    sortRows(all_);
+    if (rows_.size() == all_.size()) rows_ = all_;
+    else sortRows(rows_);
     endResetModel();
   }
   uint64_t totalSize() const {
@@ -159,18 +245,18 @@ class ArchiveModel final : public QAbstractTableModel {
     return total;
   }
  private:
-  QIcon fileIcon_;
+  QVector<ArchiveRow> all_;
   QIcon dirIcon_;
   QIcon upIcon_;
   QLocale locale_;
   mutable QHash<qint64, QString> modifiedText_;
   int sortColumn_ = 0;
   Qt::SortOrder sortOrder_ = Qt::AscendingOrder;
-  void sortRows() {
+  void sortRows(QVector<ArchiveRow> &items) {
     QCollator collator;
     collator.setNumericMode(true);
     collator.setCaseSensitivity(Qt::CaseInsensitive);
-    std::stable_sort(rows_.begin(), rows_.end(), [&](const ArchiveRow &a, const ArchiveRow &b) {
+    std::stable_sort(items.begin(), items.end(), [&](const ArchiveRow &a, const ArchiveRow &b) {
       if (a.parent != b.parent) return a.parent;
       if (a.directory != b.directory) return a.directory;
       int compare = 0;
@@ -192,62 +278,6 @@ void chineseButtons(QDialogButtonBox *buttons) {
     if (auto *button = buttons->button(pair.first)) button->setText(QString::fromUtf8(pair.second));
 }
 
-QIcon commandIcon(const QString &name) {
-  QPixmap pixmap(64, 64);
-  pixmap.fill(Qt::transparent);
-  QPainter p(&pixmap);
-  p.setRenderHint(QPainter::Antialiasing);
-  p.scale(2, 2);
-  p.setPen(QPen(QColor("#a16a21"), 1.5));
-  p.setBrush(QColor("#f3cb78"));
-  if (name == QLatin1String("passwordButton")) {
-    p.setPen(QPen(QColor("#ac7c1e"), 3, Qt::SolidLine, Qt::RoundCap));
-    p.setBrush(QColor("#ffe39b"));
-    p.drawEllipse(QRectF(4, 3, 12, 12));
-    p.drawLine(QPointF(14, 14), QPointF(27, 27));
-    p.drawLine(QPointF(22, 22), QPointF(26, 18));
-    p.drawLine(QPointF(25, 25), QPointF(29, 21));
-  } else if (name == QLatin1String("infoButton")) {
-    p.setPen(Qt::NoPen); p.setBrush(QColor("#4584c1")); p.drawEllipse(QRectF(3, 3, 26, 26));
-    p.setPen(Qt::white); QFont font = p.font(); font.setBold(true); font.setPixelSize(23); p.setFont(font);
-    p.drawText(QRectF(3, 2, 26, 28), Qt::AlignCenter, QStringLiteral("i"));
-  } else if (name == QLatin1String("openButton")) {
-    p.drawRoundedRect(QRectF(3, 7, 24, 21), 2, 2);
-    p.setBrush(QColor("#ffdf90")); p.drawPolygon(QPolygonF{QPointF(3, 14), QPointF(30, 14), QPointF(25, 28), QPointF(3, 28)});
-  } else {
-    p.drawRoundedRect(QRectF(4, 6, 24, 22), 2, 2);
-    p.setBrush(QColor("#ffe4a5")); p.drawRect(QRectF(4, 6, 24, 6));
-    p.setPen(QPen(QColor("#287e48"), 3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    if (name == QLatin1String("extractButton")) {
-      p.drawLine(QPointF(16, 3), QPointF(16, 21));
-      p.drawLine(QPointF(10, 15), QPointF(16, 21)); p.drawLine(QPointF(16, 21), QPointF(22, 15));
-    } else if (name == QLatin1String("testButton")) {
-      p.drawLine(QPointF(9, 19), QPointF(14, 24)); p.drawLine(QPointF(14, 24), QPointF(24, 14));
-    } else if (name == QLatin1String("addButton")) {
-      p.drawLine(QPointF(16, 14), QPointF(16, 24)); p.drawLine(QPointF(11, 19), QPointF(21, 19));
-    }
-  }
-  return QIcon(pixmap);
-}
-class CommandButton final : public QPushButton {
- public:
-  CommandButton(const QString &text, QWidget *parent) : QPushButton(text, parent) {
-    setFixedSize(74, 66);
-    setFlat(true);
-  }
- protected:
-  void paintEvent(QPaintEvent *) override {
-    QPainter p(this);
-    if (isEnabled() && (underMouse() || isDown() || hasFocus())) {
-      p.setPen(QColor("#b5cce4")); p.setBrush(isDown() ? QColor("#dce9f6") : QColor("#eaf2fa"));
-      p.drawRoundedRect(rect().adjusted(2, 2, -2, -2), 3, 3);
-    }
-    icon().paint(&p, QRect((width() - 30) / 2, 5, 30, 30), Qt::AlignCenter,
-                 isEnabled() ? QIcon::Normal : QIcon::Disabled);
-    p.setPen(palette().color(isEnabled() ? QPalette::Active : QPalette::Disabled, QPalette::ButtonText));
-    p.drawText(QRect(0, 39, width(), 22), Qt::AlignCenter, text());
-  }
-};
 bool savePassword(const QByteArray &secret) {
   QVector<QByteArray> book = PasswordBook::load();
   bool exists = book.contains(secret);
@@ -289,6 +319,7 @@ bool looksLikeArchive(const QString &name) {
       QStringLiteral(".dmg"), QStringLiteral(".xar")};
   for (const auto &suffix : suffixes)
     if (lower.endsWith(suffix)) return true;
+  if (lower.endsWith(".zipx") || lower.endsWith(".zip.删")) return true;
   const int dot = lower.lastIndexOf(QLatin1Char('.'));
   if (dot < 0) return false;
   const QString ext = lower.mid(dot + 1);
@@ -366,17 +397,36 @@ void wipeList(QVector<QByteArray> &items) {
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   setWindowTitle(QStringLiteral("MilkZip"));
-  resize(1040, 650);
+  resize(1080, 680);
   menuBar()->setNativeMenuBar(false);
-  setStyleSheet(QStringLiteral(
-      "QMainWindow { background: #f5f6f8; }"
-      "QToolBar { background: #f5f6f8; border: 0; border-bottom: 1px solid #cbd1d9; spacing: 3px; padding: 3px 8px; }"
-      "QMenuBar { background: #fafafa; border-bottom: 1px solid #dedfe2; }"
-      "QTableView { background: white; alternate-background-color: #f6f8fb; color: #202934; border: 0; selection-background-color: #dceafa; selection-color: #102f54; }"
-      "QHeaderView::section { background: #f6f7f9; color: #4b5665; border: 0; border-bottom: 1px solid #d6dbe2; border-right: 1px solid #e2e5e9; padding: 7px 10px; }"
-      "QStatusBar { background: #f5f6f8; border-top: 1px solid #d6dbe2; }"
-      "QLineEdit#pathBar { background: white; color: #253247; border: 1px solid #cbd1d9; border-radius: 3px; padding: 5px 9px; }"
-      "QPushButton#upButton { padding: 4px 8px; }"));
+  setStyleSheet(QStringLiteral(R"(
+    QWidget { color:#0F172A; font-size:13px }
+    QMainWindow,QStatusBar {background:#F4F6FA}
+    QDialog,QMenuBar,QMenu,QToolBar,QListWidget,QComboBox QAbstractItemView {background:white}
+    QMenu::item:selected,QMenuBar::item:selected {background:#E0ECFF;color:#1E3A8A}
+    QToolBar {border:0;border-bottom:1px solid #E2E8F0;spacing:4px;padding:7px 10px}
+    QPushButton {background:white;border:1px solid #E2E8F0;border-radius:8px;padding:6px 10px}
+    QToolBar QPushButton {border:0;padding:9px 12px;font-weight:600}
+    #sidebar {background:#F8FAFC;border-right:1px solid #E2E8F0}
+    #sidebar QPushButton {background:transparent;border:0;text-align:left;padding:6px}
+    #sidebar QPushButton:hover,QPushButton:hover {background:#EFF6FF;color:#1D4ED8}
+    #sidebar QPushButton:pressed,QPushButton:pressed {background:#DBEAFE}
+    QPushButton:disabled,QComboBox:disabled {color:#94A3B8;background:#F1F5F9}
+    #extractButton:enabled,QPushButton#extractOk:enabled,QPushButton#passwordOk:enabled {background:#2563EB;color:white}
+    #extractButton:enabled:hover,#extractOk:hover,#passwordOk:hover {background:#1D4ED8}
+    #extractButton:enabled:pressed {background:#1E40AF}
+    QLineEdit,QSpinBox,QComboBox,QListWidget {background:white;border:1px solid #CBD5E1;border-radius:6px;padding:6px 8px;selection-background-color:#2563EB;selection-color:white}
+    QTableView::item {padding:0 5px}
+    QLineEdit:focus,QComboBox:focus {border-color:#2563EB}
+    QTableView {background:white;alternate-background-color:#F8FAFC;border:1px solid #E2E8F0;selection-background-color:#E0ECFF;selection-color:#1E3A8A}
+    QTableView::item:hover {background:#E0ECFF;color:#1E3A8A}
+    QHeaderView::section {background:white;color:#475569;border:0;border-bottom:1px solid #E2E8F0;padding:9px;font-weight:600}
+    #banner {background:#EFF6FF;border-radius:8px}
+    #banner QPushButton {color:#1D4ED8}
+    #card {background:white;border:1px solid #E2E8F0;border-radius:10px}
+    QLabel[heading="true"] {font-weight:600;color:#475569;padding:5px}
+    QStatusBar::item {border:0}
+  )"));
   setMinimumSize(640, 400);
   setAcceptDrops(true);
 
@@ -425,7 +475,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   toolbar->setMovable(false);
   toolbar->setFloatable(false);
   auto addFlat = [&](const QString &text, const char *name) {
-    auto *button = new CommandButton(text, toolbar);
+    auto *button = new QPushButton(text, toolbar);
+    button->setIconSize(QSize(22,22));
     button->setIcon(commandIcon(QLatin1String(name)));
     button->setToolTip(text);
     button->setObjectName(name);
@@ -435,6 +486,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   };
   addButton_ = addFlat(QStringLiteral("添加"), "addButton");
   extractButton_ = addFlat(QStringLiteral("解压"), "extractButton");
+  quick_ = addFlat("一键解压", "quickExtractButton");
   testButton_ = addFlat(QStringLiteral("测试"), "testButton");
   toolbar->addSeparator();
   openButton_ = addFlat(QStringLiteral("打开"), "openButton");
@@ -443,27 +495,72 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   connect(passwordButton, &QPushButton::clicked, this, &MainWindow::showPasswordBook);
 
   auto *central = new QWidget(this);
-  auto *layout = new QVBoxLayout(central);
-  layout->setContentsMargins(0, 0, 0, 0);
-  layout->setSpacing(0);
+  auto *body = new QHBoxLayout(central);
+  body->setContentsMargins(0,0,0,0);
+  auto *side = new QWidget(central);
+  setupSidebar(side);
+  body->addWidget(side);
+  auto *toggle = viewMenu->addAction("侧边栏");
+  toggle->setCheckable(true);
+  toggle->setChecked(true);
+  connect(toggle, &QAction::toggled, side, &QWidget::setVisible);
+  auto *layout = new QVBoxLayout();
+  body->addLayout(layout,1);
+  layout->setContentsMargins(4, 10, 12, 8);
+  layout->setSpacing(9);
   pathBar_ = new QLineEdit(central);
   pathBar_->setObjectName(QStringLiteral("pathBar"));
   pathBar_->setClearButtonEnabled(false);
   auto *navigation = new QHBoxLayout();
-  navigation->setContentsMargins(8, 7, 8, 7);
+  navigation->setContentsMargins(0, 0, 0, 0);
   navigation->setSpacing(7);
   upButton_ = new QPushButton(central);
-  upButton_->setIcon(style()->standardIcon(QStyle::SP_ArrowUp));
+  upButton_->setText("↑ 上级");
   upButton_->setObjectName(QStringLiteral("upButton"));
   upButton_->setToolTip(QStringLiteral("上一级（Alt+↑）"));
-  upButton_->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Up));
+
   navigation->addWidget(upButton_);
-  navigation->addWidget(pathBar_, 1);
+  auto *refresh = new QPushButton("⟳ 刷新");
+  refresh->setObjectName("refreshButton");
+  refresh->setShortcut(Qt::Key_F5);
+  connect(refresh, &QPushButton::clicked, this, [this] {
+    if (busy_) return;
+    if (insideArchive_) openPath(archivePath_);
+    else browseDirectory(directory_);
+  });
+  navigation->addWidget(refresh);
+  navigation->addWidget(pathBar_, 3);
+  filter_ = new QLineEdit;
+  filter_->setObjectName("filterEdit");
+  filter_->setPlaceholderText("搜索文件名…");
+  filter_->setClearButtonEnabled(true);
+  navigation->addWidget(filter_,1);
   layout->addLayout(navigation);
+  banner_ = new QWidget;
+  banner_->setObjectName("banner");
+  auto *context = new QHBoxLayout(banner_);
+  context->setContentsMargins(10,5,6,5);
+  auto *badge = new QLabel;
+  badge->setPixmap(commandIcon("package").pixmap(20,20));
+  context->addWidget(badge);
+  summary_ = new QLabel;
+  summary_->setTextFormat(Qt::PlainText);
+  summary_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  context->addWidget(summary_,1);
+  auto *unpack = new QPushButton("一键解压到同名文件夹");
+  auto *back = new QPushButton("返回所在目录");
+  context->addWidget(unpack);
+  context->addWidget(back);
+  connect(unpack,&QPushButton::clicked,quick_,&QPushButton::click);
+  connect(back,&QPushButton::clicked,this,[this]{ browseDirectory(directory_); });
+  layout->addWidget(banner_);
   model_ = new ArchiveModel(this);
+  connect(filter_,&QLineEdit::textChanged,model_,&ArchiveModel::filter);
   table_ = new QTableView(central);
   table_->setObjectName(QStringLiteral("archiveTable"));
   table_->setModel(model_);
+  table_->setMouseTracking(true);
+  table_->horizontalHeader()->setMinimumSectionSize(105);
   table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
   table_->setSelectionBehavior(QAbstractItemView::SelectRows);
   table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -473,13 +570,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   table_->setAlternatingRowColors(true);
   table_->setSortingEnabled(true);
   table_->sortByColumn(0, Qt::AscendingOrder);
-  table_->verticalHeader()->setDefaultSectionSize(29);
+  table_->verticalHeader()->setDefaultSectionSize(34);
   table_->setIconSize(QSize(18, 18));
   table_->verticalHeader()->hide();
   table_->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
   table_->horizontalHeader()->setStretchLastSection(true);
   table_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-  table_->setColumnWidth(1, 110);
+  table_->setColumnWidth(1, 120);
   table_->setColumnWidth(2, 110);
   table_->setColumnWidth(3, 160);
   layout->addWidget(table_, 1);
@@ -494,9 +591,23 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   status_ = new QLabel(this);
   status_->setObjectName(QStringLiteral("statusLabel"));
   status_->setTextFormat(Qt::PlainText);
+  status_->setMargin(6);
+  status_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
   statusBar()->addWidget(status_, 1);
+  completion_ = new QWidget;
+  auto *actions = new QHBoxLayout(completion_);
+  actions->setContentsMargins(0,0,0,0);
+  auto *browseOutput = new QPushButton("打开输出目录");
+  auto *reveal = new QPushButton("在系统管理器中显示");
+  actions->addWidget(browseOutput);
+  actions->addWidget(reveal);
+  connect(browseOutput,&QPushButton::clicked,this,[this]{ browseDirectory(output_); });
+  connect(reveal,&QPushButton::clicked,this,[this]{ QDesktopServices::openUrl(QUrl::fromLocalFile(output_)); });
+  statusBar()->addPermanentWidget(completion_);
+  completion_->hide();
+  setupActions();
   auto *offline = new QLabel(QStringLiteral("● 本地处理 · 无需联网"), this);
-  offline->setStyleSheet(QStringLiteral("color: #417155; padding: 4px 10px;"));
+  offline->setStyleSheet(QStringLiteral("color: #15803D; padding: 4px 10px;"));
   statusBar()->addPermanentWidget(offline);
   statusBar()->addPermanentWidget(progress_);
   statusBar()->addPermanentWidget(cancelButton_);
@@ -504,11 +615,12 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
   connect(openButton_, &QPushButton::clicked, this, &MainWindow::chooseArchive);
   connect(addButton_, &QPushButton::clicked, this, &MainWindow::addFiles);
   connect(extractButton_, &QPushButton::clicked, this, [this] {
-    if (busy_ || !archive_) return;
+    const QString source = selectedSource();
+    if (busy_ || source.isEmpty()) return;
     QDialog dialog(this);
     dialog.setWindowTitle(QStringLiteral("解压"));
     auto *box = new QVBoxLayout(&dialog);
-    auto *edit = new QLineEdit(QDir::toNativeSeparators(suggestedExtractDirectory(archivePath_)), &dialog);
+    auto *edit = new QLineEdit(QDir::toNativeSeparators(suggestedExtractDirectory(source)), &dialog);
     edit->setObjectName(QStringLiteral("destinationEdit"));
     auto *browse = new QPushButton(QStringLiteral("浏览…"), &dialog);
     auto *row = new QHBoxLayout();
@@ -516,7 +628,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     row->addWidget(browse);
     box->addWidget(new QLabel(QStringLiteral("解压到"), &dialog));
     box->addLayout(row);
-    dialog.resize(560, 330);
+    dialog.resize(600, 420);
+    edit->setCursorPosition(static_cast<int>(edit->text().size()));
+    box->setContentsMargins(22,20,22,20);
+    box->setSpacing(13);
     auto *nested = new QCheckBox(QStringLiteral("自动解开内层压缩包，直到没有压缩包"), &dialog);
     nested->setChecked(true);
     nested->setObjectName(QStringLiteral("nestedCheck"));
@@ -541,7 +656,25 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     auto *keep = new QCheckBox(QStringLiteral("保留解出的中间压缩包"), &dialog);
     keep->setChecked(keepIntermediate_);
     box->addWidget(keep);
-    auto *note = new QLabel(QStringLiteral("原始压缩包始终保留。遇到缺卷或同名文件会停止，已解出的文件可保留。"), &dialog);
+    auto *deletion = new QHBoxLayout;
+    auto *check = new QCheckBox(remove_->text());
+    check->setObjectName("dialogDeleteSourceCheck");
+    check->setChecked(remove_->isChecked());
+    auto *choice = new QComboBox;
+    choice->setObjectName("dialogDeleteSourceModeCombo");
+    choice->addItems({removeMode_->itemText(0),removeMode_->itemText(1)});
+    choice->setCurrentIndex(removeMode_->currentIndex());
+    choice->setEnabled(check->isChecked());
+    connect(check,&QCheckBox::toggled,choice,&QWidget::setEnabled);
+    connect(check,&QCheckBox::toggled,remove_,&QCheckBox::setChecked);
+    connect(remove_,&QCheckBox::toggled,check,&QCheckBox::setChecked);
+    connect(choice,&QComboBox::currentIndexChanged,removeMode_,&QComboBox::setCurrentIndex);
+    connect(removeMode_,&QComboBox::currentIndexChanged,choice,&QComboBox::setCurrentIndex);
+    deletion->addWidget(check);
+    deletion->addWidget(choice);
+    box->addLayout(deletion);
+    auto *note = new QLabel("仅在全部成功后删除原包及分卷。彻底删除无法撤销，设置会自动保存。", &dialog);
+    note->setStyleSheet("color:#475569");
     note->setWordWrap(true);
     box->addWidget(note);
     connect(nested, &QCheckBox::toggled, &dialog, [=](bool enabled) {
@@ -552,6 +685,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     auto *ok = buttons->button(QDialogButtonBox::Ok);
     ok->setObjectName(QStringLiteral("extractOk"));
     ok->setText(QStringLiteral("确定"));
+    ok->setStyleSheet("QPushButton { background:#2563EB; color:white; padding:6px 18px }"
+                      "QPushButton:hover { background:#1D4ED8 }");
     box->addWidget(buttons);
     connect(browse, &QPushButton::clicked, &dialog, [this, edit] {
       const QString start = existingDirectoryForDialog(edit->text());
@@ -566,7 +701,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     askLayers_ = mode->currentIndex() == 1;
     keepIntermediate_ = keep->isChecked();
     nestedByteLimitGiB_ = limit->currentIndex() == 1 ? 4 : limit->currentIndex() == 2 ? 16 : 64;
-    startExtract(archivePath_, normalizeExtractDirectory(edit->text(), archivePath_), nested->isChecked());
+    startExtract(source, normalizeExtractDirectory(edit->text(), source), nested->isChecked());
   });
   connect(testButton_, &QPushButton::clicked, this, &MainWindow::testArchive);
   connect(infoButton_, &QPushButton::clicked, this, &MainWindow::showInfo);
@@ -598,7 +733,16 @@ void MainWindow::setBusy(bool busy, bool extracting) {
   extracting_ = extracting;
   openButton_->setEnabled(!busy);
   addButton_->setEnabled(!busy && !insideArchive_);
-  extractButton_->setEnabled(!busy && archive_ != nullptr);
+  updateCommands();
+  banner_->setVisible(insideArchive_);
+  banner_->setEnabled(!busy);
+  remove_->setEnabled(!busy);
+  removeMode_->setEnabled(!busy && remove_->isChecked());
+  filter_->setEnabled(!busy);
+  if (busy) {
+    completion_->hide();
+    status_->setToolTip({});
+  }
   testButton_->setEnabled(!busy && archive_ != nullptr);
   infoButton_->setEnabled(!busy);
   upButton_->setEnabled(!busy);
@@ -617,6 +761,7 @@ void MainWindow::setBusy(bool busy, bool extracting) {
 void MainWindow::browseDirectory(const QString &path) {
   QFileInfo info(path);
   if (!info.isDir()) return;
+  filter_->clear();
   insideArchive_ = false;
   archive_.reset();
   archiveRows_.clear();
@@ -693,6 +838,7 @@ void MainWindow::fillArchiveRows(const QVector<ArchiveRow> &rows) {
 }
 
 void MainWindow::enterArchiveFolder(const QString &prefix) {
+  filter_->clear();
   archivePrefix_ = prefix;
   pathBar_->setText(QDir::toNativeSeparators(archivePath_) + QLatin1Char('/') +
                     archivePrefix_.left(archivePrefix_.size() - (archivePrefix_.endsWith(QLatin1Char('/')) ? 1 : 0)));
@@ -759,6 +905,10 @@ void MainWindow::chooseArchive() {
 void MainWindow::addFiles() {
   if (busy_ || insideArchive_) return;
   const QStringList files = QFileDialog::getOpenFileNames(this, QStringLiteral("添加到压缩包"), directory_);
+  createZip(files);
+}
+
+void MainWindow::createZip(const QStringList &files) {
   if (files.isEmpty()) return;
   const QString zip = QFileDialog::getSaveFileName(this, QStringLiteral("保存 ZIP"), directory_,
                                                    QStringLiteral("ZIP (*.zip)"));
@@ -836,6 +986,8 @@ void MainWindow::showPasswordBook() {
   dialog.setWindowTitle(QStringLiteral("本地密码本"));
   dialog.resize(480, 400);
   auto *layout = new QVBoxLayout(&dialog);
+  layout->setContentsMargins(20,20,20,20);
+  layout->setSpacing(12);
   auto *hint = new QLabel(QStringLiteral("按列表顺序尝试，全部失败后再询问。最多 64 条，每条不超过 1024 UTF-8 字节。"), &dialog);
   hint->setWordWrap(true);
   layout->addWidget(hint);
@@ -942,6 +1094,8 @@ void MainWindow::showPasswordBook() {
 
 void MainWindow::openPath(QString path) {
   if (busy_) return;
+  if (QFileInfo(path).isDir()) { browseDirectory(path); return; }
+  filter_->clear();
   if (!QFileInfo(path).isFile()) {
     showError(ARCHIVER_ERR_IO, {});
     return;
@@ -982,19 +1136,36 @@ void MainWindow::quickExtract(const QString &source) {
   startExtract(path, dest, true, {}, true);
 }
 
-std::shared_ptr<DesktopSecret> MainWindow::askPassword(bool rejected, bool *save) {
+std::shared_ptr<DesktopSecret> MainWindow::askPassword(bool rejected, bool *save, const QString &filename) {
   if (save) *save = false;
   QDialog dialog(this);
   dialog.setObjectName(QStringLiteral("archivePasswordDialog"));
   dialog.setWindowTitle(QStringLiteral("压缩包密码"));
   dialog.resize(400, 180);
   auto *layout = new QVBoxLayout(&dialog);
+  layout->setContentsMargins(20,20,20,20);
+  layout->setSpacing(12);
+  auto *title = new QLabel(filename);
+  title->setTextFormat(Qt::PlainText);
+  title->setWordWrap(true);
+  title->setProperty("heading",true);
+  layout->addWidget(title);
   layout->addWidget(new QLabel(rejected ? QStringLiteral("密码不正确，请重试。")
       : QStringLiteral("已尝试本次密码和本地密码本，请输入其他密码。"), &dialog));
   auto *edit = new QLineEdit(&dialog);
   edit->setObjectName(QStringLiteral("passwordEdit"));
   edit->setEchoMode(QLineEdit::Normal);
-  layout->addWidget(edit);
+  auto *field = new QHBoxLayout;
+  auto *toggle = new QPushButton("隐藏");
+  toggle->setAutoDefault(false);
+  connect(toggle,&QPushButton::clicked,edit,[edit,toggle]{
+    bool hide = edit->echoMode() == QLineEdit::Normal;
+    edit->setEchoMode(hide ? QLineEdit::Password : QLineEdit::Normal);
+    toggle->setText(hide ? "显示" : "隐藏");
+  });
+  field->addWidget(edit,1);
+  field->addWidget(toggle);
+  layout->addLayout(field);
   auto *keep = new QCheckBox(QStringLiteral("验证成功后保存到本地密码本"), &dialog);
   keep->setVisible(PasswordBook::available());
   layout->addWidget(keep);
@@ -1026,6 +1197,11 @@ void MainWindow::startOpen(const QString &path, std::shared_ptr<DesktopSecret> s
       archive_ = result.session;
       insideArchive_ = true;
       archiveRows_ = result.rows;
+      recent_.prepend(path);
+      updateRecent();
+      summary_->setText(QString("%1   ·   %2 项   ·   %3").arg(QFileInfo(path).fileName())
+                        .arg(result.rows.size()).arg(QLocale().formattedDataSize(result.total)));
+      summary_->setToolTip(summary_->text());
       if (save && secret && result.session->secret && result.session->secret->bytes == secret->bytes && !savePassword(secret->bytes))
         QMessageBox::warning(this, QStringLiteral("密码未保存"), QStringLiteral("密码已验证，但密码本已满或无法写入。"));
     }
@@ -1036,7 +1212,7 @@ void MainWindow::startOpen(const QString &path, std::shared_ptr<DesktopSecret> s
     }
     if (result.code == ARCHIVER_ERR_PASSWORD_REQUIRED || result.code == ARCHIVER_ERR_PASSWORD) {
       bool save = false;
-      auto nextSecret = askPassword(secret != nullptr || result.code == ARCHIVER_ERR_PASSWORD, &save);
+      auto nextSecret = askPassword(secret != nullptr || result.code == ARCHIVER_ERR_PASSWORD, &save, QFileInfo(path).fileName());
       if (nextSecret) {
         startOpen(path, std::move(nextSecret), save);
       } else {
@@ -1092,6 +1268,7 @@ void MainWindow::startOpen(const QString &path, std::shared_ptr<DesktopSecret> s
           ArchiveRow row;
           row.path = QString::fromUtf8(entry.path);
           row.name = row.path;
+          row.archive = looksLikeArchive(row.name);
           row.size = entry.size;
           row.packed = entry.packed_size;
           row.hasPacked = true;
@@ -1120,11 +1297,20 @@ void MainWindow::startExtract(const QString &sourcePath, const QString &dest, bo
     status_->setText(QStringLiteral("请选择一个完整的输出文件夹路径。"));
     return;
   }
-  auto session = archive_;
-  if (!secret && session) secret = session->secret;
+  if (!secret && archive_ && sourcePath == archivePath_) secret = archive_->secret;
   work_ = std::make_shared<DesktopWorkState>();
   auto state = work_;
-  const QString path = sourcePath;
+  const QString path = QFileInfo(sourcePath).absoluteFilePath();
+  const bool deleteSource = remove_->isChecked();
+  const bool permanent = removeMode_->currentIndex() == 1;
+  QFileInfoList volumes;
+  if (deleteSource) {
+    for (const auto &file : collectSourceVolumePaths(path)) {
+      QFileInfo snapshot(file);
+      snapshot.stat();
+      volumes.append(snapshot);
+    }
+  }
   const int depth = quick ? 32 : (nested ? nestedDepth_ : 1);
   const bool askLayers = !quick && nested && askLayers_;
   const bool keep = quick ? false : keepIntermediate_;
@@ -1133,7 +1319,7 @@ void MainWindow::startExtract(const QString &sourcePath, const QString &dest, bo
   setBusy(true, true);
   status_->setText(QStringLiteral("正在解压…"));
   auto *watcher = new QFutureWatcher<ExtractResult>(this);
-  connect(watcher, &QFutureWatcher<ExtractResult>::finished, this, [this, watcher, dest] {
+  connect(watcher, &QFutureWatcher<ExtractResult>::finished, this, [this, watcher, dest, path, volumes, deleteSource, permanent] {
     const ExtractResult result = watcher->result();
     watcher->deleteLater();
     setBusy(false);
@@ -1148,10 +1334,37 @@ void MainWindow::startExtract(const QString &sourcePath, const QString &dest, bo
     lastExtractReport_.replace(QStringLiteral("failed [unsupported]: "), QStringLiteral("未解开（暂不支持）："));
     reportAction_->setEnabled(true);
     if (closeAfterFinish_) { close(); return; }
-    if (result.code == ARCHIVER_ERR_CANCELLED)
+    if (result.code == ARCHIVER_ERR_CANCELLED || work_->cancel.load())
       status_->setText(QStringLiteral("已取消解压。已完成的文件和文件夹可能保留。"));
     else if (result.code != ARCHIVER_OK) showError(result.code, lastExtractReport_);
-    else status_->setText(QStringLiteral("解压完成。文件已保存到 %1").arg(QDir::toNativeSeparators(dest)));
+    else {
+      QString message = "解压完成";
+      if (deleteSource) {
+        const bool viewing = archive_ && (archivePath_ == path || volumes.contains(QFileInfo(archivePath_)));
+        if (viewing) archive_.reset();
+        QStringList failed;
+        if (volumes.isEmpty()) failed.append(path);
+        for (const auto &before : volumes) {
+          const QString file = before.absoluteFilePath();
+          const QFileInfo now(file);
+          if (!now.isFile() || now.isSymLink() != before.isSymLink() ||
+              now.size() != before.size() || now.lastModified() != before.lastModified() ||
+              !(permanent ? QFile::remove(file) : QFile::moveToTrash(file))) failed.append(file);
+          else recent_.removeAll(file);
+        }
+        updateRecent();
+        if (viewing) browseDirectory(dest);
+        else if (!insideArchive_) browseDirectory(directory_);
+        if (!failed.isEmpty()) {
+          message += " · 原包删除失败 " + QString::number(failed.size()) + " 项（详见解压结果）";
+          lastExtractReport_ += "\n未删除文件：\n" + failed.join("\n");
+        } else message += permanent ? " · 已彻底删除原包" : " · 已移至回收站";
+      }
+      status_->setText(message);
+      status_->setToolTip(dest);
+      output_ = dest;
+      completion_->show();
+    }
     if (result.passwordSaveFailed)
       QMessageBox::warning(this, QStringLiteral("密码未保存"), QStringLiteral("密码已验证，但密码本已满或无法写入。"));
   });
@@ -1176,7 +1389,7 @@ void MainWindow::startExtract(const QString &sourcePath, const QString &dest, bo
       QMetaObject::invokeMethod(this, [&] {
         if (closeAfterFinish_ || state->cancel.load()) return;
         status_->setText(QStringLiteral("等待密码：%1").arg(current));
-        entered = askPassword(rejected, &save);
+        entered = askPassword(rejected, &save, current);
       }, Qt::BlockingQueuedConnection);
       if (!entered || state->cancel.load() || static_cast<uint32_t>(entered->bytes.size()) >= capacity) return 0;
       memcpy(buffer, entered->bytes.constData(), entered->bytes.size());
@@ -1296,4 +1509,161 @@ void MainWindow::closeEvent(QCloseEvent *event) {
   } else {
     event->accept();
   }
+}
+
+void MainWindow::setupSidebar(QWidget *side) {
+  side->setObjectName("sidebar");
+  side->setFixedWidth(204);
+  auto *column = new QVBoxLayout(side);
+  auto *scroll = new QScrollArea;
+  scroll->setFrameShape(QFrame::NoFrame);
+  scroll->setWidgetResizable(true);
+  scroll->setStyleSheet("QScrollArea, QWidget#places {background:#F8FAFC}");
+  auto *places = new QWidget;
+  places->setObjectName("places");
+  scroll->setWidget(places);
+  column->addWidget(scroll,1);
+  auto *links = new QVBoxLayout(places);
+  links->setContentsMargins(0,0,0,0);
+  links->setSpacing(3);
+  auto heading = [](QString text) {
+    auto *label = new QLabel(text);
+    label->setProperty("heading",true);
+    return label;
+  };
+  links->addWidget(heading("快速位置"));
+  auto add = [this,links](QString title,QString path) {
+    if (path.isEmpty() || !QFileInfo(path).isDir()) return;
+    auto *button = new QPushButton(commandIcon("dir"),title);
+    button->setToolTip(path);
+    links->addWidget(button);
+    connect(button,&QPushButton::clicked,this,[this,path]{ if (!busy_) browseDirectory(path); });
+  };
+  add("主目录",QDir::homePath());
+  add("桌面",QStandardPaths::writableLocation(QStandardPaths::DesktopLocation));
+  add("下载",QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
+  add("文档",QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation));
+  for (const auto &drive : QDir::drives()) add(QDir::toNativeSeparators(drive.filePath()),drive.filePath());
+  links->addSpacing(12);
+  links->addWidget(heading("最近打开"));
+  recentLayout_ = new QVBoxLayout;
+  links->addLayout(recentLayout_);
+  links->addStretch();
+  auto *card = new QFrame;
+  card->setObjectName("card");
+  auto *options = new QVBoxLayout(card);
+  options->addWidget(heading("解压选项"));
+  remove_ = new QCheckBox("解压后删除原压缩包");
+  remove_->setObjectName("deleteSourceCheck");
+  options->addWidget(remove_);
+  removeMode_ = new QComboBox;
+  removeMode_->setObjectName("deleteSourceModeCombo");
+  removeMode_->addItems({"移至回收站","立即彻底删除"});
+  options->addWidget(removeMode_);
+  column->addWidget(card);
+#ifndef ARCHIVER_TEST_MODE
+  if (!QStandardPaths::isTestModeEnabled() && !qEnvironmentVariableIsSet("ARCHIVER_TEST_MODE")) {
+    settings_ = std::make_unique<QSettings>("MilkZip","MilkZip");
+    recent_ = settings_->value("recent").toStringList();
+    remove_->setChecked(settings_->value("deleteSource",false).toBool());
+    removeMode_->setCurrentIndex(settings_->value("permanent",false).toBool() ? 1 : 0);
+  }
+#endif
+  removeMode_->setEnabled(remove_->isChecked());
+  connect(remove_,&QCheckBox::toggled,this,[this](bool checked){
+    removeMode_->setEnabled(checked && !busy_);
+    if (settings_) settings_->setValue("deleteSource",checked);
+  });
+  connect(removeMode_,&QComboBox::currentIndexChanged,this,[this](int index){
+    if (settings_) settings_->setValue("permanent",index == 1);
+  });
+  updateRecent();
+}
+
+void MainWindow::updateRecent() {
+  while (recentLayout_->count()) {
+    auto *item = recentLayout_->takeAt(0);
+    item->widget()->deleteLater();
+    delete item;
+  }
+  recent_.removeDuplicates();
+  recent_.removeIf([](const QString &path){ return !QFileInfo(path).isFile(); });
+  recent_ = recent_.mid(0,6);
+  if (settings_) settings_->setValue("recent",recent_);
+  for (const auto &path : std::as_const(recent_)) {
+    auto *button = new QPushButton(commandIcon("package"),
+        fontMetrics().elidedText(QFileInfo(path).fileName(),Qt::ElideMiddle,120).replace("&","&&"));
+    button->setToolTip(path);
+    recentLayout_->addWidget(button);
+    connect(button,&QPushButton::clicked,this,[this,path]{
+      if (QFileInfo(path).isFile()) openPath(path);
+      else updateRecent();
+    });
+  }
+  if (recent_.isEmpty()) recentLayout_->addWidget(new QLabel("  暂无记录"));
+}
+
+QString MainWindow::selectedSource() const {
+  if (archive_) return archivePath_;
+  const auto *entry = model_->rowAt(table_->currentIndex().row());
+  return entry && !entry->directory && table_->selectionModel()->isSelected(table_->currentIndex())
+      ? entry->path : QString();
+}
+
+void MainWindow::updateCommands() {
+  const bool ready = !busy_ && !selectedSource().isEmpty();
+  quick_->setEnabled(ready);
+  extractButton_->setEnabled(ready);
+}
+
+void MainWindow::setupActions() {
+  connect(table_->selectionModel(),&QItemSelectionModel::selectionChanged,this,&MainWindow::updateCommands);
+  connect(table_->selectionModel(),&QItemSelectionModel::currentChanged,this,&MainWindow::updateCommands);
+  connect(model_,&QAbstractItemModel::modelReset,this,&MainWindow::updateCommands);
+  connect(quick_,&QPushButton::clicked,this,[this]{ quickExtract(selectedSource()); });
+  for (const auto &key : {QKeySequence(Qt::Key_Backspace),QKeySequence(Qt::ALT | Qt::Key_Up)}) {
+    auto *shortcut = new QShortcut(key,this);
+    auto enable = [this,shortcut]{ shortcut->setEnabled(!filter_->hasFocus() && !pathBar_->hasFocus()); };
+    connect(qApp,&QApplication::focusChanged,this,enable);
+    connect(shortcut,&QShortcut::activated,this,&MainWindow::goUp);
+  }
+  connect(new QShortcut(QKeySequence("Ctrl+F"),this),&QShortcut::activated,this,[this]{
+    filter_->setFocus(); filter_->selectAll();
+  });
+  connect(new QShortcut(Qt::Key_Escape,this),&QShortcut::activated,filter_,&QLineEdit::clear);
+  table_->setContextMenuPolicy(Qt::CustomContextMenu);
+  connect(table_,&QWidget::customContextMenuRequested,this,[this](QPoint point){
+    if (busy_) return;
+    const auto index = table_->indexAt(point);
+    if (index.isValid())
+      table_->selectionModel()->setCurrentIndex(index,QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    const auto *entry = model_->rowAt(index.row());
+    QMenu menu(this);
+    if (insideArchive_) {
+      if (entry && entry->directory)
+        menu.addAction("进入文件夹",this,[this,index]{ activateRow(index); });
+      menu.addAction("一键脱壳解压全包",quick_,&QPushButton::click);
+      menu.addAction("解压到指定目录…",extractButton_,&QPushButton::click);
+      menu.addAction("测试压缩包",this,&MainWindow::testArchive);
+      menu.addAction("查看压缩包信息",this,&MainWindow::showInfo);
+      menu.addAction("返回上一级",this,&MainWindow::goUp);
+    } else {
+      if (entry) {
+        const auto path = entry->path;
+        if (entry->directory) menu.addAction("打开文件夹",this,[this,path]{ browseDirectory(path); });
+        else {
+          menu.addAction("打开查看压缩包内容",this,[this,path]{ openPath(path); });
+          menu.addAction("一键解压到同名文件夹（自动脱壳）",this,[this,path]{ quickExtract(path); });
+          menu.addAction("解压到指定目录…",extractButton_,&QPushButton::click);
+          menu.addAction("添加到 ZIP…",this,[this,path]{ createZip({path}); });
+        }
+        menu.addAction("在系统文件管理器中显示",this,[path]{
+          QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+        });
+        menu.addSeparator();
+      }
+      menu.addAction("刷新\tF5",this,[this]{ browseDirectory(directory_); });
+    }
+    menu.exec(table_->viewport()->mapToGlobal(point));
+  });
 }

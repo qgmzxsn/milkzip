@@ -255,7 +255,7 @@ int cmd_nested(int argc, char **argv) {
   if (password_file && !load_password_file(password_file, passwords)) return ARCHIVER_ERR_IO;
   std::vector<const char *> views;
   for (std::string &password : passwords) views.push_back(password.c_str());
-  char message[1024];
+  char message[32768];
   message[0] = 0;
   ArchiverResult result = extended ? archiver_extract_nested_ex(
       argv[2], engine, argv[3], views.empty() ? nullptr : views.data(),

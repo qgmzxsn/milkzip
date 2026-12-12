@@ -12,7 +12,7 @@ int main(int argc, char **argv) {
   QApplication app(argc, argv);
   if (QStyle *vista = QStyleFactory::create(QStringLiteral("windowsvista")))
     QApplication::setStyle(vista);
-  else if (QStyle *windows = QStyleFactory::create(QStringLiteral("Windows")))
+  else if (QStyle *windows = QStyleFactory::create(QStringLiteral("Fusion")))
     QApplication::setStyle(windows);
   QApplication::setApplicationName(QStringLiteral("milkzip"));
   QApplication::setApplicationVersion(QStringLiteral(ARCHIVER_VERSION));

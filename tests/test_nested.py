@@ -8,6 +8,7 @@ import lzma
 import os
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
@@ -191,6 +192,38 @@ class NestedTests(unittest.TestCase):
         self.assertEqual(code, 9)
         self.assertEqual(list(out.iterdir()), [])
 
+    def test_same_name_locality_and_collision(self):
+        inner = zip_bytes({'same.zip': zip_bytes({'note': b'inner'})})
+        archive = self.archive('same.zip', {'sub/same.zip': inner, 'sub/note': b'outer'})
+        code, message, out = self.run_extract(archive)
+        self.assertEqual(code, 0, message)
+        self.assertEqual((out / 'sub/note').read_bytes(), b'outer')
+        self.assertEqual((out / 'sub/same.zip.unpacked/note').read_bytes(), b'inner')
+        self.assertFalse(list(out.rglob('.milkzip_stage_*')))
+
+    def test_nested_unknown_and_disguised_split(self):
+        data = zip_bytes({'file': b'payload'})
+        archive = self.archive('outer.zip', {'sub/doc.pdf': b'prefix' + data,
+            'x.zip.001.删': data[:56], 'x.zip.002.删': data[56:]})
+        code, message, out = self.run_extract(archive)
+        self.assertEqual(code, 0, message)
+        self.assertEqual((out / 'sub/file').read_bytes(), b'payload')
+        self.assertEqual((out / 'file').read_bytes(), b'payload')
+        self.assertFalse(list(out.glob('x.zip.*')))
+
+    def test_nested_pkware(self):
+        data = bytearray(b'PK\x07\x08' + zip_bytes({'hello': b'payload' * 64}))
+        cd = data.index(b'PK\x01\x02')
+        struct.pack_into('<I', data, cd + 42, 4)
+        struct.pack_into('<HH', data, len(data) - 18, 2, 2)
+        struct.pack_into('<I', data, len(data) - 6, 0)
+        archive = self.archive('outer.zip', {'PART.Z01': data[:90], 'PART.Z02': data[90:cd],
+                                              'PART.ZIP': data[cd:]})
+        code, message, out = self.run_extract(archive)
+        self.assertEqual(code, 0, message)
+        self.assertEqual((out / 'hello').read_bytes(), b'payload' * 64)
+        self.assertFalse(list(out.glob('PART.*')))
+
     def test_nested_split_group_is_extracted_once(self):
         source = self.root / 'payload.bin'
         source.write_bytes(os.urandom(20000))
@@ -201,7 +234,7 @@ class NestedTests(unittest.TestCase):
         code, message, out = self.run_extract(archive)
         self.assertEqual(code, 0, message)
         self.assertEqual((out / 'payload.bin').read_bytes(), source.read_bytes())
-        self.assertTrue((out / 'parts.7z.001').exists())
+        self.assertFalse(list(out.glob('parts.7z.*')))
 
     def test_standalone_compression_has_a_safe_output_name(self):
         for ext, compress in [('gz', gzip.compress), ('bz2', bz2.compress), ('xz', lzma.compress)]:
@@ -223,11 +256,12 @@ class NestedTests(unittest.TestCase):
         self.assertEqual((out / 'payload.bin').read_bytes(), source.read_bytes())
 
     def test_nested_missing_first_volume_is_not_silently_skipped(self):
-        archive = self.archive('outer.zip', {'parts.7z.002': b'continuation'})
+        archive = self.archive('outer.zip', {'parts.7z.002': b'continuation', 'parts.7z.003': b'last'})
         code, message, out = self.run_extract(archive)
         self.assertEqual(code, 10)
         self.assertIn('parts.7z.001', message)
         self.assertTrue((out / 'parts.7z.002').exists())
+        self.assertEqual(message.count('failed [missing-volume]'), 1)
 
     def test_missing_leading_volume_is_named(self):
         archive = self.root / 'parts.7z.002'
