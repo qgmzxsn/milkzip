@@ -21,7 +21,7 @@ extern "C" {
 #  define ARCHIVER_API __attribute__((visibility("default")))
 #endif
 
-#define ARCHIVER_VERSION "0.7.0"
+#define ARCHIVER_VERSION "0.7.1"
 
 typedef enum ArchiverResult {
   ARCHIVER_OK = 0,
@@ -157,6 +157,17 @@ ARCHIVER_API ArchiverResult archiver_extract_nested_ex(
     const char *const *passwords, uint32_t password_count,
     const ArchiverNestedOptions *options, ArchiverProgressCallback progress,
     void *progress_user, char *message_buf, uint32_t message_cap);
+
+/* As above, with a synchronous notification after opening the outer archive
+   and before writing output. Paths are borrowed for the call only. The flag
+   identifies a numeric sequence assembled by the Split handler. */
+typedef void (*ArchiverSourceCallback)(const char *path, int numeric, void *user);
+ARCHIVER_API ArchiverResult archiver_extract_nested_with_sources(
+    const char *archive_path, const char *engine_path, const char *dest_dir,
+    const char *const *passwords, uint32_t password_count,
+    const ArchiverNestedOptions *options, ArchiverProgressCallback progress,
+    void *progress_user, char *message_buf, uint32_t message_cap,
+    ArchiverSourceCallback source, void *source_user);
 
 #ifdef __cplusplus
 }

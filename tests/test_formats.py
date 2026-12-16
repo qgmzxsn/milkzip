@@ -92,7 +92,7 @@ class FormatTests(unittest.TestCase):
                  lzma.compress(PAYLOAD, format=lzma.FORMAT_ALONE), frame,
                  tarred({'hello.txt': PAYLOAD})]
         for i, data in enumerate(cases):
-            for name in ['unknown.txt', 'unknown', 'wrong.zip']:
+            for name in ['unknown.txt', 'unknown', 'wrong.zip', 'report.2024.pdf']:
                 with self.subTest(format=i, name=name):
                     code, message, out = self.extract(name, data)
                     self.assertEqual(code, 0, message); self.assert_payload(out)
@@ -121,7 +121,7 @@ class FormatTests(unittest.TestCase):
 
     def test_lz4_linked_checksums_and_legacy(self):
         for filename in ['linked.lz4', 'legacy.lz4']:
-            for name in ['data.lz4', 'data.txt', 'data', '中文😀.lz4']:
+            for name in ['data.lz4', 'data.txt', 'data', '中文😀.lz4', 'report.2024.pdf']:
                 with self.subTest(fixture=filename, name=name):
                     code, message, out = self.extract(name, (FIXTURES / filename).read_bytes())
                     self.assertEqual(code, 0, message); self.assert_payload(out, LZ4_PAYLOAD)

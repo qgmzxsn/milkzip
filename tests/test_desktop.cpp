@@ -4,6 +4,10 @@
 #include <QAction>
 #include <QApplication>
 #include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
+#include <QUrl>
 #include <QFile>
 #include <QFileInfo>
 #include <QDialog>
@@ -73,7 +77,13 @@ class DesktopTests : public QObject {
       for (const auto &path : expected) QCOMPARE(collectSourceVolumePaths(path),expected);
     }
   }
+  void splitDeletion_data() {
+    QTest::addColumn<QString>("firstVolume");
+    QTest::newRow("original") << QStringLiteral("parts.7z.001");
+    QTest::newRow("renamed") << QStringLiteral("parts.7z.MP4");
+  }
   void splitDeletion() {
+    QFETCH(QString, firstVolume);
     QTemporaryDir temp(QDir::currentPath() + "/desktop-test-XXXXXX");
     QVERIFY(temp.isValid());
     QFile data(temp.filePath("file.txt"));
@@ -85,9 +95,15 @@ class DesktopTests : public QObject {
     process.start(sevenZip,{"a","-mx=0","-v1k","parts.7z","file.txt"});
     QVERIFY(process.waitForFinished(15000));
     QCOMPARE(process.exitCode(),0);
-    const QString source = temp.filePath("parts.7z.001");
-    const auto files = collectSourceVolumePaths(source);
+    const QString source = temp.filePath(firstVolume);
+    const QString original = temp.filePath("parts.7z.001");
+    if (source != original) QVERIFY(QFile::rename(original, source));
+    const auto files = QDir(temp.path()).entryList({"parts.7z.*"}, QDir::Files);
     QVERIFY(files.size() > 2);
+    QFile unrelated(temp.filePath(QStringLiteral("parts.7z.%1").arg(files.size() + 1, 3, 10, QLatin1Char('0'))));
+    QVERIFY(unrelated.open(QFile::WriteOnly));
+    QCOMPARE(unrelated.write("keep"), 4);
+    unrelated.close();
     MainWindow window;
     auto *check = window.findChild<QCheckBox *>("deleteSourceCheck");
     auto *mode = window.findChild<QComboBox *>("deleteSourceModeCombo");
@@ -99,7 +115,9 @@ class DesktopTests : public QObject {
     window.findChild<QPushButton *>("quickExtractButton")->click();
     QTRY_VERIFY_WITH_TIMEOUT(!window.isBusy(),10000);
     QVERIFY(QFile::exists(temp.filePath("parts/file.txt")));
-    for (const auto &path : files) QVERIFY(!QFile::exists(path));
+    for (const auto &name : files) QVERIFY(!QFile::exists(temp.filePath(name)));
+    QVERIFY(unrelated.open(QFile::ReadOnly));
+    QCOMPARE(unrelated.readAll(), QByteArray("keep"));
     QCOMPARE(QDir::fromNativeSeparators(window.findChild<QLineEdit *>("pathBar")->text()),temp.filePath("parts"));
   }
   void openAndExtract() {
@@ -319,11 +337,18 @@ class DesktopTests : public QObject {
     auto *report = window.findChild<QAction *>("extractionReportAction");
     QVERIFY(report && report->isEnabled());
   }
+  void doubleClickRenamedArchiveWithoutChangingSuffix_data() {
+    QTest::addColumn<QString>("name");
+    QTest::newRow("text") << QStringLiteral("archive.txt");
+    QTest::newRow("pdf") << QStringLiteral("archive.pdf");
+    QTest::newRow("unknown") << QStringLiteral("archive.q9unknown");
+  }
   void doubleClickRenamedArchiveWithoutChangingSuffix() {
+    QFETCH(QString, name);
     QTemporaryDir temp(QDir::currentPath() + "/desktop-test-XXXXXX");
     QVERIFY(temp.isValid());
     const QString original = temp.path() + "/original.zip";
-    const QString renamed = temp.path() + "/archive.txt";
+    const QString renamed = temp.filePath(name);
     QVERIFY(makeArchive(temp.path(), original, "renamed payload"));
     QVERIFY(QFile::rename(original, renamed));
     MainWindow window;
@@ -334,7 +359,7 @@ class DesktopTests : public QObject {
     QModelIndex target;
     for (int row = 0; row < table->model()->rowCount(); ++row) {
       const auto index = table->model()->index(row, 0);
-      if (index.data().toString() == "archive.txt") target = index;
+      if (index.data().toString() == name) target = index;
     }
     QVERIFY(target.isValid());
     QString unexpectedError;
@@ -346,13 +371,72 @@ class DesktopTests : public QObject {
       }
     });
     closeUnexpected.start(10);
-    QVERIFY(QMetaObject::invokeMethod(table, "doubleClicked", Qt::DirectConnection, Q_ARG(QModelIndex, target)));
+    window.show();
+    QTRY_VERIFY(table->viewport()->isVisible());
+    table->scrollTo(target);
+    const QPoint point = table->visualRect(target).center();
+    QCOMPARE(table->indexAt(point), target);
+    QTest::mouseClick(table->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+    QTest::mouseDClick(table->viewport(), Qt::LeftButton, Qt::NoModifier, point);
     QTRY_VERIFY_WITH_TIMEOUT(!window.isBusy(), 15000);
     QVERIFY2(unexpectedError.isEmpty(), qPrintable(unexpectedError));
     QFile output(suggestedExtractDirectory(renamed) + "/hello.txt");
     QVERIFY(output.open(QIODevice::ReadOnly));
     QCOMPARE(output.readAll(), QByteArray("renamed payload"));
     QVERIFY(QFile::exists(renamed));
+  }
+  void dropRenamedArchiveAndQuickExtractRenamedInner() {
+    QTemporaryDir temp(QDir::currentPath() + "/desktop-test-XXXXXX");
+    QVERIFY(temp.isValid());
+    const QString inner = temp.filePath("inner.7z");
+    QVERIFY(makeArchive(temp.path(), inner, "nested payload"));
+    QVERIFY(QFile::rename(inner, temp.filePath("inner.q9unknown")));
+    QProcess process;
+    process.setWorkingDirectory(temp.path());
+    process.start(sevenZip, {"a", "-tzip", "outer.zip", "inner.q9unknown"});
+    QVERIFY(process.waitForFinished(15000));
+    QCOMPARE(process.exitCode(), 0);
+    const QString source = temp.filePath("outer.pdf");
+    QVERIFY(QFile::rename(temp.filePath("outer.zip"), source));
+
+    MainWindow window;
+    window.show();
+    QString error;
+    QTimer dismiss;
+    connect(&dismiss, &QTimer::timeout, [&] {
+      if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+        error = dialog->text() + "\n" + dialog->detailedText();
+        dialog->accept();
+      }
+    });
+    dismiss.start(10);
+    QMimeData data;
+    data.setUrls({QUrl::fromLocalFile(source)});
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+    const QPointF dragPoint(1, 1);
+#else
+    const QPoint dragPoint(1, 1);
+#endif
+    QDragEnterEvent enter(dragPoint, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&window, &enter);
+    QVERIFY(enter.isAccepted());
+    QDropEvent drop(QPointF(1, 1), Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(&window, &drop);
+    QVERIFY(drop.isAccepted());
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isBusy(), 15000);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    auto *model = window.findChild<QTableView *>("archiveTable")->model();
+    QCOMPARE(model->rowCount(), 1);
+    QCOMPARE(model->index(0, 0).data().toString(), QStringLiteral("inner.q9unknown"));
+    auto *quick = window.findChild<QPushButton *>("quickExtractButton");
+    QVERIFY(quick && quick->isEnabled());
+    quick->click();
+    QTRY_VERIFY_WITH_TIMEOUT(!window.isBusy(), 15000);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QFile output(temp.filePath("outer/hello.txt"));
+    QVERIFY(output.open(QIODevice::ReadOnly));
+    QCOMPARE(output.readAll(), QByteArray("nested payload"));
+    QVERIFY(QFile::exists(source));
   }
   void partialExtractionContinuesAndExposesReport() {
     QTemporaryDir temp(QDir::currentPath() + "/desktop-test-XXXXXX");

@@ -375,6 +375,7 @@ struct VolumeContext {
   std::string next_absent;
   std::string suffix;
   bool raw_z = false;
+  uint64_t expected_size = 0; // CRC-checked 7z start header, if available
   uint64_t total = 0;
   std::vector<std::string> used;
 };
@@ -1111,6 +1112,7 @@ Z7_COM7F_IMF(OpenCallback::GetStream(const wchar_t *name, IInStream **inStream))
   if (!volumes) return S_FALSE;
   std::string leaf;
   if (!safe_volume_leaf(name, leaf)) return S_FALSE;
+  if (volumes->expected_size && volumes->total >= volumes->expected_size) return S_FALSE;
   if (volumes->raw_z) {
     auto dot = leaf.rfind('.');
     if (dot == std::string::npos || !all_digits(leaf.substr(dot + 1))) return S_FALSE;
@@ -1118,7 +1120,9 @@ Z7_COM7F_IMF(OpenCallback::GetStream(const wchar_t *name, IInStream **inStream))
     leaf = leaf.substr(0, dot + 1) + (digits.size() < 2 ? "z0" : "z") + digits;
   }
   std::string full = sibling(join_dir(volumes->directory, leaf + volumes->suffix));
-  if (volumes->allowed && !volumes->allowed->count(fs::u8path(full).lexically_normal())) {
+  std::error_code ec;
+  if ((volumes->allowed && !volumes->allowed->count(fs::u8path(full).lexically_normal())) ||
+      fs::is_symlink(fs::symlink_status(fs::u8path(full), ec))) {
     volumes->next_absent = leaf + volumes->suffix;
     return S_FALSE;
   }
@@ -1301,6 +1305,7 @@ void fill_volume_context(VolumeContext &ctx, const std::string &path) {
   ctx.archive_name = logical_name(base_name_of(path));
   ctx.suffix = base_name_of(path).substr(ctx.archive_name.size());
   ctx.raw_z = false;
+  ctx.expected_size = 0;
   ctx.used.clear();
   ctx.total = 0;
   file_size_of(path, &ctx.total);
@@ -1784,7 +1789,6 @@ ArchiverResult open_numeric_volume(ArchiverArchive *archive, Kind kind, const st
     archive->message = "7-Zip library has no split handler";
     return ARCHIVER_ERR_ENGINE;
   }
-  fill_volume_context(archive->volumes, path);
   auto &vol = archive->volumes;
   const auto dot = vol.archive_name.rfind('.');
   if (dot != std::string::npos && z_number(basename_lower(vol.archive_name).substr(dot + 1))) {
@@ -1881,6 +1885,20 @@ ArchiverResult open_numeric_volume(ArchiverArchive *archive, Kind kind, const st
       return ARCHIVER_ERR_MISSING_VOLUME;
     }
     return inner_open;
+  }
+  if (inner == Kind::Zip && !vol.used.empty()) {
+    PROPVARIANT physical{};
+    inner_archive->GetArchiveProperty(kpidPhySize, &physical);
+    const uint64_t end = prop_u64(physical);
+    prop_clear(&physical);
+    // Split requests files until it encounters a gap. There may be extra
+    // numbered files after a complete ZIP; never mark them for cleanup.
+    while (end && vol.total > end && !vol.used.empty()) {
+      uint64_t bytes;
+      if (!file_size_of(vol.used.back(), &bytes) || bytes > vol.total - end) break;
+      vol.total -= bytes;
+      vol.used.pop_back();
+    }
   }
   if (inner == Kind::Zip && !saved_absent.empty()) {
     PROPVARIANT errors{};
@@ -2210,7 +2228,7 @@ ArchiverResult open_disguised(ArchiverArchive *archive, const std::string &path,
   return ARCHIVER_ERR_UNSUPPORTED;
 }
 
-std::string leading_volume(const std::string &path) {
+std::string standard_leader(const std::string &path) {
   auto logical = logical_name(path);
   auto suffix = path.substr(logical.size());
   auto base = basename_lower(logical);
@@ -2306,13 +2324,169 @@ Kind content_kind(const std::string &path) {
   return Kind::Unsupported;
 }
 
+// Keep the physical path separate from the name given to 7-Zip's Split
+// handler. The latter is just a template for .002, .003, ... on disk.
+struct VolumePlan {
+  std::string first;
+  std::string numeric_name;
+  std::string suffix;
+  Kind detected = Kind::Unsupported;
+  bool standalone = false;
+  bool ambiguous = false;
+};
+
+bool numeric_leaf(const std::string &name, std::string &prefix, std::string &digits) {
+  const auto pos = name.rfind('.');
+  const auto start = pos == std::string::npos ? 0 : pos + 1;
+  digits = name.substr(start);
+  if (digits.size() < 2 || digits.size() > 4 || !all_digits(digits)) return false;
+  prefix = name.substr(0, start);
+  return true;
+}
+
+uint64_t seven_archive_length(const std::string &path) {
+  unsigned char h[32];
+  size_t got;
+  if (!read_at(path, 0, h, sizeof(h), &got) || got != sizeof(h) || !is_7z_sig(h) ||
+      crc32_bytes(h + 12, 20, 0) != read_u32(h + 8)) return 0;
+  const auto offset = read_u64(h + 12), length = read_u64(h + 20);
+  if (offset > UINT64_MAX - 32 || length > UINT64_MAX - 32 - offset) return 0;
+  return 32 + offset + length;
+}
+
+bool eligible_part(const std::string &path, const LayerFiles *allowed) {
+  const auto file = fs::u8path(path).lexically_normal();
+  if (allowed && !allowed->count(file)) return false;
+  std::error_code ec;
+  return fs::is_regular_file(fs::symlink_status(file, ec));
+}
+
+// A complete file such as report.2024.pdf must never be redirected to
+// report.0001.pdf. Only look for additional parts for an incomplete header.
+bool needs_continuation(const std::string &path, Kind kind) {
+  uint64_t size = 0, start = 0;
+  if (!file_size_of(path, &size)) return false;
+  if (kind == Kind::SevenZ) {
+    const auto expected = seven_archive_length(path);
+    return expected && expected > size;
+  }
+  if (kind != Kind::Zip) return false;
+  unsigned char h[4];
+  size_t got;
+  return read_at(path, 0, h, sizeof(h), &got) && got == sizeof(h) && is_zip_local(h) &&
+         !zip_start_from_eocd(path, size, &start);
+}
+
+// Candidate continuations must have a matching stem, no competing original
+// first volume, and one unambiguous numbering scheme. Never try arbitrary
+// permutations of files in the directory.
+VolumePlan resolve_volumes(const std::string &path, const LayerFiles *allowed, bool follow = true) {
+  VolumePlan plan{path, {}, {}};
+  const auto leaf = base_name_of(path), dir = parent_dir_of(path);
+  const auto dot = leaf.rfind('.');
+  const auto stem = dot == std::string::npos ? leaf : leaf.substr(0, dot);
+  std::string prefix, digits;
+  bool numbered = numeric_leaf(leaf, prefix, digits);
+  if (!numbered && dot != std::string::npos && numeric_leaf(stem, prefix, digits) &&
+      (digits.front() == '0' || logical_name(leaf) == stem)) {
+    numbered = true;
+    plan.suffix = leaf.substr(dot);
+  }
+  plan.detected = content_kind(path);
+  const auto kind = plan.detected;
+  const bool raw = kind == Kind::Zip || kind == Kind::SevenZ;
+  const auto logical = basename_lower(logical_name(leaf));
+  const auto ext = logical.substr(logical.rfind('.') + 1);
+  // Preserve native multi-disk ZIP routing, including a .z01 with a PK
+  // spanning marker. Number-like suffixes must not redirect other formats.
+  if ((raw && !z_number(ext) && !needs_continuation(path, kind)) ||
+      (numbered && !raw && kind != Kind::Unsupported && strtoul(digits.c_str(), nullptr, 10) != 1)) {
+    plan.standalone = true;
+    return plan;
+  }
+  // Numbered photos such as 002.jpg are common independent payloads.
+  if (numbered && !raw && !plan.suffix.empty() &&
+      (prefix.empty() || logical_name(leaf) != stem)) return plan;
+  if (numbered) {
+    const auto first = prefix + std::string(digits.size() - 1, '0') + "1";
+    plan.numeric_name = first;
+    if (first + plan.suffix == leaf) {
+      if (!raw || plan.suffix.empty()) return plan;
+      const auto second = first.substr(0, first.size() - 1) + "2";
+      if (eligible_part(sibling(join_dir(dir, second + plan.suffix)), allowed)) return plan;
+      if (!eligible_part(sibling(join_dir(dir, first)), allowed) &&
+          (eligible_part(sibling(join_dir(dir, second)), allowed) ||
+           later_volume_exists(dir, second, ""))) plan.suffix.clear();
+      return plan;
+    }
+    plan.first = sibling(join_dir(dir, first + plan.suffix));
+    if (!follow || eligible_part(plan.first, allowed) || !plan.suffix.empty()) return plan;
+    // A later part can still lead back to an appended or replaced extension.
+    std::string candidate;
+    std::error_code ec;
+    fs::directory_iterator it(fs::u8path(dir.empty() ? "." : dir), ec);
+    for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+      const auto name = it->path().filename().u8string();
+      const auto n = name.rfind('.');
+      if (n == std::string::npos) continue;
+      const auto base = basename_lower(name.substr(0, n));
+      if (base != basename_lower(first) && base + "." != basename_lower(prefix) &&
+          base + ".7z." != basename_lower(prefix) && base + ".zip." != basename_lower(prefix)) continue;
+      const auto file = join_dir(dir, name);
+      if (name == leaf || !eligible_part(file, allowed) ||
+          !needs_continuation(file, content_kind(file))) continue;
+      if (!candidate.empty()) return plan;
+      candidate = file;
+    }
+    if (!ec && !candidate.empty()) {
+      auto other = resolve_volumes(candidate, allowed, false);
+      if (basename_lower(other.numeric_name) == basename_lower(first) && other.suffix.empty()) return other;
+    }
+    if (prefix.empty()) {
+      plan.first = path;
+      plan.numeric_name.clear();
+    }
+    return plan;
+  }
+  plan.first = standard_leader(path);
+  if (!raw || numeric_volume_name(path) || plan.first != path) return plan;
+
+  const auto base = basename_lower(stem);
+  std::set<std::string> candidates;
+  std::error_code ec;
+  fs::directory_iterator it(fs::u8path(dir.empty() ? "." : dir), ec);
+  for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+    const auto name = it->path().filename().u8string();
+    if (!numeric_leaf(name, prefix, digits) || strtoul(digits.c_str(), nullptr, 10) < 2) continue;
+    const auto key = basename_lower(prefix);
+    if (key != base + "." && key != basename_lower(leaf) + "." &&
+        key != base + ".7z." && key != base + ".zip.") continue;
+    if (!eligible_part(join_dir(dir, name), allowed)) continue;
+    candidates.insert(prefix + std::string(digits.size() - 1, '0') + "1");
+  }
+  plan.ambiguous = candidates.size() > 1;
+  if (!ec && candidates.size() == 1 &&
+      !eligible_part(sibling(join_dir(dir, *candidates.begin())), allowed)) {
+    plan.numeric_name = *candidates.begin();
+  }
+  return plan;
+}
+
 ArchiverResult open_archive_impl(const char *input_path, const char *engine_path,
                                  const char *password, ArchiverArchive **out,
-                                 uint64_t scan_window, const LayerFiles *allowed = nullptr) {
+                                 uint64_t scan_window, const LayerFiles *allowed = nullptr,
+                                 const VolumePlan *resolved = nullptr) {
   if (!out) return ARCHIVER_ERR_ARGUMENT;
   *out = nullptr;
   if (!input_path || !input_path[0]) return ARCHIVER_ERR_ARGUMENT;
-  const std::string normalized = leading_volume(input_path);
+  const auto plan = resolved ? *resolved : resolve_volumes(input_path, allowed);
+  if (plan.ambiguous) {
+    auto *failed = new ArchiverArchive();
+    failed->message = "ambiguous volume names";
+    *out = failed;
+    return ARCHIVER_ERR_MISSING_VOLUME;
+  }
+  const auto &normalized = plan.first;
   const char *archive_path = normalized.c_str();
   if ((allowed && !allowed->count(fs::u8path(normalized).lexically_normal())) ||
       (normalized != input_path && !regular_file_exists(normalized))) {
@@ -2323,7 +2497,7 @@ ArchiverResult open_archive_impl(const char *input_path, const char *engine_path
   }
 
   const Kind hint = classify(archive_path);
-  Kind detected = content_kind(archive_path);
+  Kind detected = normalized == input_path ? plan.detected : content_kind(archive_path);
   Kind kind = detected == Kind::Unsupported ? hint : detected;
   // Preserve the existing transparent tar wrappers when the suffix agrees.
   if ((hint == Kind::TarGz && detected == Kind::Gzip) ||
@@ -2346,6 +2520,9 @@ ArchiverResult open_archive_impl(const char *input_path, const char *engine_path
     size_t dot = name.rfind('.');
     if (dot != std::string::npos) name.resize(dot);
     else name += ".out";
+    // An unnamed stream such as report.2024.pdf otherwise creates a
+    // report.2024 child that recursion would treat as a missing volume.
+    if (numeric_volume_name(name)) name += ".out";
     archive->fallback_name = name.empty() ? "content" : name;
   }
   if (kind == Kind::Lz4) {
@@ -2409,7 +2586,12 @@ ArchiverResult open_archive_impl(const char *input_path, const char *engine_path
         }
       }
     }
-  } else if (numeric_volume_name(archive_path)) {
+  } else if (!plan.standalone && (!plan.numeric_name.empty() || numeric_volume_name(archive_path))) {
+    if (!plan.numeric_name.empty()) {
+      archive->volumes.archive_name = plan.numeric_name;
+      archive->volumes.suffix = plan.suffix;
+      if (kind == Kind::SevenZ) archive->volumes.expected_size = seven_archive_length(normalized);
+    }
     result = open_numeric_volume(archive.get(), kind, archive_path, pw);
   } else {
     result = open_kind(archive.get(), kind, archive_path, pw, &archive->volumes);
@@ -3088,6 +3270,8 @@ constexpr uint64_t kNestedRatioLimit = 1000;
 constexpr uint64_t kNestedRatioFloor = 1ull << 20;
 
 struct NestedBudget {
+  ArchiverSourceCallback source = nullptr;
+  void *source_user = nullptr;
   int depth = 0;
   uint64_t bytes = 0;
   uint32_t files = 0;
@@ -3233,6 +3417,14 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
     wipe_string(entered);
     return opened;
   }
+  // Report only the files actually consumed by the outer handler. An
+  // independent filename scan could delete a similarly named bystander.
+  if (budget.depth == 0 && budget.source) {
+    const int numeric = archive->owner_archive && !archive->volumes.raw_z;
+    budget.source(archive->source_path.c_str(), numeric, budget.source_user);
+    for (const auto &part : archive->volumes.used)
+      budget.source(part.c_str(), numeric, budget.source_user);
+  }
   std::vector<ListedEntry> entries = archive->entries;
   uint64_t declared = 0;
   uint32_t count = static_cast<uint32_t>(entries.size());
@@ -3291,7 +3483,8 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
     const std::string &rel = entry.path;
     if (entry.is_dir || entry.is_symlink) continue;
     const std::string full = join_dir(dest, rel);
-    auto first = leading_volume(full);
+    const auto plan = resolve_volumes(full, &produced);
+    const auto &first = plan.first;
     if (fs::u8path(first).lexically_normal() != fs::u8path(full).lexically_normal()) {
       if (produced.count(fs::u8path(first).lexically_normal())) continue;
       if (missing.insert(first).second) archives.push_back(rel);
@@ -3300,7 +3493,7 @@ ArchiverResult nested_extract(const std::string &path, const char *engine, const
     const Kind hint = classify(rel);
     if (progress && progress(0, 0, progress_user)) return ARCHIVER_ERR_CANCELLED;
     ArchiverArchive *inner = nullptr;
-    ArchiverResult trial = open_archive_impl(full.c_str(), engine, nullptr, &inner, kDisguiseScanWindow, &produced);
+    ArchiverResult trial = open_archive_impl(full.c_str(), engine, nullptr, &inner, kDisguiseScanWindow, &produced, &plan);
     bool is_archive = trial == ARCHIVER_OK || trial == ARCHIVER_ERR_PASSWORD_REQUIRED ||
                       trial == ARCHIVER_ERR_PASSWORD || trial == ARCHIVER_ERR_MISSING_VOLUME;
     if (trial == ARCHIVER_ERR_PATH || trial == ARCHIVER_ERR_ENGINE) {
@@ -3405,10 +3598,21 @@ ArchiverResult archiver_extract_nested_ex(const char *archive_path, const char *
     const char *dest_dir, const char *const *passwords, uint32_t password_count,
     const ArchiverNestedOptions *options, ArchiverProgressCallback progress, void *progress_user,
     char *message_buf, uint32_t message_cap) {
+  return archiver_extract_nested_with_sources(archive_path, engine_path, dest_dir, passwords,
+      password_count, options, progress, progress_user, message_buf, message_cap, nullptr, nullptr);
+}
+
+ArchiverResult archiver_extract_nested_with_sources(const char *archive_path, const char *engine_path,
+    const char *dest_dir, const char *const *passwords, uint32_t password_count,
+    const ArchiverNestedOptions *options, ArchiverProgressCallback progress, void *progress_user,
+    char *message_buf, uint32_t message_cap,
+    ArchiverSourceCallback source, void *source_user) {
   if (!archive_path || !archive_path[0] || !dest_dir || !dest_dir[0] || !options ||
       options->max_depth < 1 || options->max_depth > 32 || options->max_output_bytes > kWriteCap)
     return ARCHIVER_ERR_ARGUMENT;
   NestedBudget budget;
+  budget.source = source;
+  budget.source_user = source_user;
   std::string message;
   ArchiverResult result = nested_extract(archive_path, engine_path, dest_dir, passwords, password_count,
       nullptr, budget, progress, progress_user, message, options);

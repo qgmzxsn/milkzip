@@ -297,7 +297,8 @@ int reportProgress(uint64_t completed, uint64_t total, void *user) {
   return state->cancel.load(std::memory_order_relaxed) ? 1 : 0;
 }
 
-bool looksLikeArchive(const QString &name) {
+// This hint only controls the icon. The engine probes every selected file by content.
+bool hasArchiveIconSuffix(const QString &name) {
   const QString lower = name.toLower();
   static const QStringList suffixes = {
       QStringLiteral(".zip"), QStringLiteral(".7z"), QStringLiteral(".tar"),
@@ -339,6 +340,8 @@ QString errorText(int code, const QString &detail) {
     case ARCHIVER_ERR_PATH:
       return QStringLiteral("已停止：压缩包或输出路径包含不安全的路径或链接。");
     case ARCHIVER_ERR_MISSING_VOLUME:
+      if (detail.contains(QStringLiteral("ambiguous volume names")))
+        return QStringLiteral("发现多组可能匹配的分卷。请把同一组文件单独放到一个文件夹后重试。");
       return QStringLiteral("缺少分卷。%1").arg(detail);
     case ARCHIVER_ERR_NEED_CHOICE:
       return QStringLiteral("这一层有多个压缩包，需要先选择一个。\n%1").arg(detail);
@@ -380,6 +383,8 @@ struct OpenResult {
   int matched = -1;
 };
 struct ExtractResult {
+  QFileInfoList sources;
+  bool numeric = false;
   bool passwordSaveFailed = false;
   ArchiverResult code = ARCHIVER_OK;
   QString detail;
@@ -788,7 +793,7 @@ void MainWindow::browseDirectory(const QString &path) {
     row.modified = entry.lastModified().toSecsSinceEpoch();
     row.directory = entry.isDir();
     row.symlink = entry.isSymLink();
-    row.archive = !entry.isDir() && looksLikeArchive(entry.fileName());
+    row.archive = !entry.isDir() && hasArchiveIconSuffix(entry.fileName());
     rows.push_back(row);
   }
   model_->setRows(rows);
@@ -895,10 +900,17 @@ void MainWindow::activateRow(const QModelIndex &index) {
 
 void MainWindow::chooseArchive() {
   if (busy_) return;
+#ifdef Q_OS_WIN
+  const QString allFiles = QStringLiteral("所有文件 (*.*)");
+#else
+  const QString allFiles = QStringLiteral("所有文件 (*)");
+#endif
   const QString path = QFileDialog::getOpenFileName(
-      this, QStringLiteral("打开"), directory_,
-      QStringLiteral("所有文件 (*);;压缩包 (*.zip *.7z *.tar *.tgz *.tar.gz *.tbz *.tbz2 *.tar.bz2 "
-                     "*.txz *.tar.xz *.tzst *.tar.zst *.rar *.001 *.gz *.bz2 *.xz *.zst *.lz4 *.lzma *.Z *.cab *.iso *.udf *.wim *.swm *.arj *.lzh *.lha *.cpio *.ar *.deb *.rpm *.dmg *.xar *.mp4 *.mkv *.avi *.mov *.m4v *.webm *.jpg *.jpeg *.png *.gif *.bmp *.webp *.exe *.sfx *.zipsc)"));
+      this, QStringLiteral("打开压缩包（按文件内容识别）"), directory_, allFiles +
+      QStringLiteral(";;常见压缩包 (*.zip *.7z *.tar *.tgz *.tar.gz *.tbz *.tbz2 *.tar.bz2 "
+                     "*.txz *.tar.xz *.tzst *.tar.zst *.rar *.001 *.gz *.bz2 *.xz *.zst *.lz4 *.lzma *.Z "
+                     "*.cab *.iso *.udf *.wim *.swm *.arj *.lzh *.lha *.cpio *.ar *.deb *.rpm *.dmg *.xar "
+                     "*.mp4 *.mkv *.avi *.mov *.m4v *.webm *.jpg *.jpeg *.png *.gif *.bmp *.webp *.exe *.sfx *.zipsc *.pdf)"));
   if (!path.isEmpty()) openPath(path);
 }
 
@@ -1268,7 +1280,7 @@ void MainWindow::startOpen(const QString &path, std::shared_ptr<DesktopSecret> s
           ArchiveRow row;
           row.path = QString::fromUtf8(entry.path);
           row.name = row.path;
-          row.archive = looksLikeArchive(row.name);
+          row.archive = hasArchiveIconSuffix(row.name);
           row.size = entry.size;
           row.packed = entry.packed_size;
           row.hasPacked = true;
@@ -1303,14 +1315,6 @@ void MainWindow::startExtract(const QString &sourcePath, const QString &dest, bo
   const QString path = QFileInfo(sourcePath).absoluteFilePath();
   const bool deleteSource = remove_->isChecked();
   const bool permanent = removeMode_->currentIndex() == 1;
-  QFileInfoList volumes;
-  if (deleteSource) {
-    for (const auto &file : collectSourceVolumePaths(path)) {
-      QFileInfo snapshot(file);
-      snapshot.stat();
-      volumes.append(snapshot);
-    }
-  }
   const int depth = quick ? 32 : (nested ? nestedDepth_ : 1);
   const bool askLayers = !quick && nested && askLayers_;
   const bool keep = quick ? false : keepIntermediate_;
@@ -1319,7 +1323,7 @@ void MainWindow::startExtract(const QString &sourcePath, const QString &dest, bo
   setBusy(true, true);
   status_->setText(QStringLiteral("正在解压…"));
   auto *watcher = new QFutureWatcher<ExtractResult>(this);
-  connect(watcher, &QFutureWatcher<ExtractResult>::finished, this, [this, watcher, dest, path, volumes, deleteSource, permanent] {
+  connect(watcher, &QFutureWatcher<ExtractResult>::finished, this, [this, watcher, dest, path, deleteSource, permanent] {
     const ExtractResult result = watcher->result();
     watcher->deleteLater();
     setBusy(false);
@@ -1340,6 +1344,13 @@ void MainWindow::startExtract(const QString &sourcePath, const QString &dest, bo
     else {
       QString message = "解压完成";
       if (deleteSource) {
+        QFileInfoList volumes = result.sources;
+        // For native formats, a handler can request arbitrary sibling names.
+        // Restrict deletion to the existing explicit volume families.
+        if (!result.numeric) {
+          const auto family = collectSourceVolumePaths(path);
+          volumes.removeIf([&](const QFileInfo &item) { return !family.contains(item.absoluteFilePath()); });
+        }
         const bool viewing = archive_ && (archivePath_ == path || volumes.contains(QFileInfo(archivePath_)));
         if (viewing) archive_.reset();
         QStringList failed;
@@ -1368,7 +1379,7 @@ void MainWindow::startExtract(const QString &sourcePath, const QString &dest, bo
     if (result.passwordSaveFailed)
       QMessageBox::warning(this, QStringLiteral("密码未保存"), QStringLiteral("密码已验证，但密码本已满或无法写入。"));
   });
-  watcher->setFuture(QtConcurrent::run([this, secret, state, dest, path, depth, askLayers, keep, byteLimit] {
+  watcher->setFuture(QtConcurrent::run([this, secret, state, dest, path, depth, askLayers, keep, byteLimit, deleteSource] {
     ExtractResult result;
     QVector<QByteArray> book = PasswordBook::load();
     if (secret && !book.contains(secret->bytes)) book.prepend(secret->bytes);
@@ -1449,8 +1460,16 @@ void MainWindow::startExtract(const QString &sourcePath, const QString &dest, bo
         if (askLayers) options.choose = [](const char *const *paths, uint32_t count, void *user) {
           return static_cast<UiCallbacks *>(user)->choose(paths, count);
         };
-        result.code = archiver_extract_nested_ex(pathBytes.constData(), nullptr, destBytes.constData(),
-            views.data(), static_cast<uint32_t>(views.size()), &options, reportProgress, state.get(), message, sizeof(message));
+        ArchiverSourceCallback snapshot = [](const char *source, int numeric, void *user) {
+          auto *result = static_cast<ExtractResult *>(user);
+          result->numeric = numeric != 0;
+          QFileInfo file(QString::fromUtf8(source));
+          file.stat();
+          if (!file.isSymLink() && !result->sources.contains(file)) result->sources.append(file);
+        };
+        result.code = archiver_extract_nested_with_sources(pathBytes.constData(), nullptr, destBytes.constData(),
+            views.data(), static_cast<uint32_t>(views.size()), &options, reportProgress, state.get(),
+            message, sizeof(message), deleteSource ? snapshot : nullptr, &result);
         result.detail = QString::fromUtf8(message);
         result.passwordSaveFailed = ui.saveFailed;
       }
