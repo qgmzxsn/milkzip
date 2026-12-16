@@ -2,13 +2,20 @@
 
 离线打开、浏览和解压本机压缩包的 Windows 桌面程序。文件和密码都在本机处理，无需账号，不上传文件，也不会运行解压出的程序。
 
-当前版本：[**v0.7.0**](https://github.com/qgmzxsn/milkzip/releases/tag/v0.7.0)。
+当前版本：[**v0.7.1**](https://github.com/qgmzxsn/milkzip/releases/tag/v0.7.1)。
 
-[**下载 Windows 64 位便携版**](https://github.com/qgmzxsn/milkzip/releases/download/v0.7.0/milkzip-0.7.0-windows-x64-portable.zip) · [校验文件](https://github.com/qgmzxsn/milkzip/releases/download/v0.7.0/SHA256SUMS.txt)
+[**下载 Windows 64 位便携版**](https://github.com/qgmzxsn/milkzip/releases/download/v0.7.1/milkzip-0.7.1-windows-x64-portable.zip) · [校验文件](https://github.com/qgmzxsn/milkzip/releases/download/v0.7.1/SHA256SUMS.txt)
 
 完整解压 ZIP 后运行 `milkzip.exe`，保留旁边所有 DLL、platforms 和许可文件。无需另装 Qt 或 7-Zip。v0.3.0 保留在历史发行版中。
 
 ![Windows 实际界面](docs/screenshots/main-window.png)
+
+## v0.7.1 改后缀的单包和首卷
+
+- 在 MilkZip 中双击或拖入改成 `.pdf`、`.mp4` 或其他后缀的压缩包。文件名中的数字（如 `报告.2024.pdf`）不再让完整的 ZIP、7z 等单包被当成后续卷。普通 PDF 仍按普通文件处理。
+- ZIP、7z 数字分卷只改了首卷后缀时，把所有分卷放在同一文件夹，直接打开改名的首卷。支持 `资料.7z.mp4 + 资料.7z.002 + 资料.7z.003`、`资料.001.pdf + 资料.002 + 资料.003` 和 `001.mp4 + 002 + 003`。原文件无需改名，也不生成拼接副本。
+- 补找分卷需要可识别的首卷内容和能对应的文件名。若文件名完全无关、存在多组匹配、分卷损坏或缺失，可能无法自动恢复。默认保留源文件，开启清理时会核对实际读取的分卷。
+- Windows 资源管理器仍使用系统默认的 PDF 或视频程序。请从 MilkZip 内打开，或把文件拖到窗口中。
 
 ## v0.7.0 界面交互与兼容性升级
 

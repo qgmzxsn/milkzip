@@ -246,6 +246,40 @@ class NestedTests(unittest.TestCase):
                 self.assertEqual((out / 'sample.txt').read_bytes(), b'normal content')
                 (out / 'sample.txt').unlink()
 
+    def test_mixed_volume_family_and_numbered_photos(self):
+        data = zip_bytes({'payload': b'content' * 1024})
+        archive = self.archive('outer.pdf', {
+            'x.003': data[4096:], 'x.mp4': data[:2048], 'x.002': data[2048:4096],
+            '001.jpg': b'image 1', '002.jpg': b'image 2', 'x.004': b'unrelated'})
+        code, message, out = self.run_extract(archive)
+        self.assertEqual(code, 0, message)
+        self.assertEqual((out / 'payload').read_bytes(), b'content' * 1024)
+        self.assertEqual((out / '002.jpg').read_bytes(), b'image 2')
+        self.assertEqual((out / 'x.004').read_bytes(), b'unrelated')
+        for part in ('x.mp4', 'x.002', 'x.003'):
+            self.assertFalse((out / part).exists())
+
+    def test_mixed_volume_does_not_read_preexisting_part(self):
+        data = zip_bytes({'payload': os.urandom(8192)})
+        archive = self.archive('outer.zip', {'x.001.mp4': data[:2048], 'x.003': data[4096:]})
+        out = self.root / 'out'
+        out.mkdir()
+        (out / 'x.002').write_bytes(data[2048:4096])
+        code, message, out = self.run_extract(archive)
+        self.assertNotEqual(code, 0, message)
+        self.assertFalse((out / 'payload').exists())
+        self.assertEqual((out / 'x.002').read_bytes(), data[2048:4096])
+
+    def test_encrypted_renamed_first(self):
+        data = self.encrypted()
+        n = len(data) // 3
+        (self.root / 'lock.7z.MP4').write_bytes(data[:n])
+        (self.root / 'lock.7z.002').write_bytes(data[n:2*n])
+        (self.root / 'lock.7z.003').write_bytes(data[2*n:])
+        code, message, out = self.run_extract(self.root / 'lock.7z.MP4', ('wrong', '内层🔑'))
+        self.assertEqual(code, 0, message)
+        self.assertEqual((out / 'hello.txt').read_bytes(), b'private payload')
+
     def test_nonleading_volume_routes_to_first(self):
         source = self.root / 'payload.bin'
         source.write_bytes(os.urandom(14000))

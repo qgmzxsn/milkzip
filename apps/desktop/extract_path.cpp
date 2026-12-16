@@ -18,7 +18,7 @@ bool endsWith(const QString &text, const QString &suffix) {
 QString stripArchiveSuffix(QString name) {
   static const QRegularExpression split("(?i)(?:[.](?:[0-9]{3,4}|[r-z][0-9]{2})$|[.]part[0-9]+(?=[.]rar$))");
   static const QStringList suffixes = {
-      ".删", ".bak", ".dat", ".bin", ".exe", ".sfx", ".zipsc", ".txt", ".zipx",
+      ".pdf", ".删", ".bak", ".dat", ".bin", ".exe", ".sfx", ".zipsc", ".txt", ".zipx",
       QStringLiteral(".tar.gz"), QStringLiteral(".tar.bz2"), QStringLiteral(".tar.xz"),
       QStringLiteral(".tar.zst"), QStringLiteral(".tbz2"), QStringLiteral(".tgz"),
       QStringLiteral(".tbz"), QStringLiteral(".txz"), QStringLiteral(".tzst"),
@@ -62,7 +62,7 @@ QStringList collectSourceVolumePaths(const QString &archivePath) {
   if (source.isSymLink()) return single;
   static const QRegularExpression pattern(
       "(?i)^(.+?)(?:[.]part([0-9]+)[.]rar|[.]([0-9]{3,4})|[.](zip|z[0-9]{2})|[.](rar|[r-y][0-9]{2}))"
-      "((?:[.](?:删|bak|dat|bin|txt|exe|sfx|zipsc|zipx|mp4|m4v|mov|jpe?g|png|gif|bmp|webp|mkv|avi|webm))*)$");
+      "((?:[.](?:pdf|删|bak|dat|bin|txt|exe|sfx|zipsc|zipx|mp4|m4v|mov|jpe?g|png|gif|bmp|webp|mkv|avi|webm))*)$");
   const auto key = pattern.match(source.fileName());
   if (!key.hasMatch()) return single;
   const int family = key.captured(2).size() ? 2 : key.captured(3).size() ? 3 :

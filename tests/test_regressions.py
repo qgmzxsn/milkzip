@@ -56,6 +56,67 @@ class ExtractionRegressions(unittest.TestCase):
                 archive.writestr(member, data)
         return path
 
+    @unittest.skipUnless(SEVEN, '7z required')
+    def test_renamed_first_numeric_volume(self):
+        payload = os.urandom(8192)
+        (self.base / 'payload').write_bytes(payload)
+        for ext in ('zip', '7z'):
+            subprocess.run([SEVEN, 'a', '-mx=0', '-v3k', 'data.' + ext, 'payload'],
+                           cwd=self.base, check=True, capture_output=True)
+            pieces = [(self.base / f'data.{ext}.{k:03}').read_bytes() for k in (1, 2, 3)]
+            for i, (first, prefix) in enumerate([
+                    ('例子.' + ext + '.MP4', '例子.' + ext + '.'),
+                    ('x.mp4', 'x.'), ('001.mp4', ''), ('book.001.pdf', 'book.'),
+                    ('abc.mp4', 'abc.' + ext + '.'), ('q.001.unknown', 'q.')]):
+                with self.subTest(ext=ext, first=first):
+                    folder = self.base / f'{ext}-{i}'
+                    folder.mkdir()
+                    paths = [folder / name for name in (first, prefix + '002', prefix + '003')]
+                    for path, part in zip(paths, pieces):
+                        path.write_bytes(part)
+                    (folder / 'unrelated.002').write_bytes(b'not a volume')
+                    self.expect_code(self.run_cli('extract', paths[0], folder / 'out'), 0)
+                    self.assertEqual((folder / 'out/payload').read_bytes(), payload)
+                    self.expect_code(self.run_cli('test', paths[-1]), 0)
+                    self.assertEqual([p.read_bytes() for p in paths], pieces)
+                    paths[1].unlink()
+                    result = self.run_cli('list', paths[0])
+                    self.expect_code(result, 10)
+                    self.assertIn(b'002', result.stdout + result.stderr)
+
+    def test_renamed_archive_wins_over_numeric_filename(self):
+        data = self.zip().read_bytes()
+        for i, name in enumerate(('notes.pdf', 'notes.PDF', 'notes.2024.pdf',
+                                  'notes.002', 'notes.001.mp4', 'notes.自定义')):
+            path = self.base / name
+            path.write_bytes(data)
+            (self.base / 'notes.0001.pdf').write_bytes(b'wrong')
+            (self.base / 'notes.001').write_bytes(b'wrong')
+            self.expect_code(self.run_cli('extract', path, self.base / str(i)), 0)
+            self.assertEqual((self.base / str(i) / 'sub/hello.txt').read_bytes(), b'hello\n')
+        pdf = self.base / 'real.pdf'
+        pdf.write_bytes(b'%PDF-1.7\n%%EOF')
+        self.assertNotEqual(self.run_cli('list', pdf).returncode, 0)
+
+    def test_stored_rar_renamed_to_pdf(self):
+        # Minimal RAR 4 fixture containing one uncompressed payload.txt.
+        archive = self.base / 'report.2024.PDF'
+        archive.write_bytes(bytes.fromhex(
+            '526172211a0700cf907300000d00000000000000fd9c7400802b001300000013'
+            '00000003dc2ead3f0000000014300b00a48100007061796c6f61642e7478744d'
+            '696c6b5a6970205241522066697874757265c43d7b00400700'
+        ))
+        self.expect_code(self.run_cli('extract', archive, self.base / 'out'), 0)
+        self.assertEqual((self.base / 'out/payload.txt').read_bytes(), b'MilkZip RAR fixture')
+
+    def test_ambiguous_renamed_volume_does_not_guess(self):
+        data = self.zip(members={'payload': os.urandom(9000)}).read_bytes()
+        first = self.base / 'movie.mp4'
+        first.write_bytes(data[:4096])
+        for name in ['movie.002', 'movie.zip.002']:
+            (self.base / name).write_bytes(data[4096:])
+        self.assertNotEqual(self.run_cli('test', first).returncode, 0)
+
     def test_raw_and_corrupt_splits(self):
         data = self.zip().read_bytes()
         for i, block in enumerate((data[:45], data[45:80], data[80:]), 1):
