@@ -86,6 +86,14 @@ class FormatTests(unittest.TestCase):
                 code, message, out = self.extract(name, zipped({'hello.txt': PAYLOAD}))
                 self.assertEqual(code, 0, message); self.assert_payload(out)
 
+    def test_complete_archive_with_volume_like_extension(self):
+        for data in [zipped({'hello.txt': PAYLOAD}), tarred({'hello.txt': PAYLOAD})]:
+            for suffix in ['.r00', '.z02', '.part02.rar', '.2024.pdf', '.002']:
+                with self.subTest(suffix=suffix):
+                    code, message, out = self.extract('complete' + suffix, data)
+                    self.assertEqual(code, 0, message)
+                    self.assert_payload(out)
+
     def test_streams_and_tar_by_content(self):
         frame = bytes.fromhex('28b52ffd0000') + ((len(PAYLOAD) << 3) | 1).to_bytes(3, 'little') + PAYLOAD
         cases = [gzip.compress(PAYLOAD), bz2.compress(PAYLOAD), lzma.compress(PAYLOAD),

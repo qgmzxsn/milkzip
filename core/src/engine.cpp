@@ -2363,7 +2363,7 @@ bool eligible_part(const std::string &path, const LayerFiles *allowed) {
 
 // A complete file such as report.2024.pdf must never be redirected to
 // report.0001.pdf. Only look for additional parts for an incomplete header.
-bool needs_continuation(const std::string &path, Kind kind) {
+bool needs_continuation(const std::string &path, Kind kind, bool check_spanning_marker = false) {
   uint64_t size = 0, start = 0;
   if (!file_size_of(path, &size)) return false;
   if (kind == Kind::SevenZ) {
@@ -2373,8 +2373,9 @@ bool needs_continuation(const std::string &path, Kind kind) {
   if (kind != Kind::Zip) return false;
   unsigned char h[4];
   size_t got;
-  return read_at(path, 0, h, sizeof(h), &got) && got == sizeof(h) && is_zip_local(h) &&
-         !zip_start_from_eocd(path, size, &start);
+  if (!read_at(path, 0, h, sizeof(h), &got) || got != sizeof(h)) return false;
+  if (check_spanning_marker && read_u32(h) == 0x08074b50) return true;
+  return is_zip_local(h) && !zip_start_from_eocd(path, size, &start);
 }
 
 // Candidate continuations must have a matching stem, no competing original
@@ -2399,8 +2400,10 @@ VolumePlan resolve_volumes(const std::string &path, const LayerFiles *allowed, b
   const auto ext = logical.substr(logical.rfind('.') + 1);
   // Preserve native multi-disk ZIP routing, including a .z01 with a PK
   // spanning marker. Number-like suffixes must not redirect other formats.
-  if ((raw && !z_number(ext) && !needs_continuation(path, kind)) ||
-      (numbered && !raw && kind != Kind::Unsupported && strtoul(digits.c_str(), nullptr, 10) != 1)) {
+  if ((raw && !needs_continuation(path, kind, z_number(ext))) ||
+      (!raw && kind != Kind::Unsupported &&
+       ((numbered && strtoul(digits.c_str(), nullptr, 10) != 1) ||
+        (!numbered && kind != Kind::Rar && split_kind(basename_lower(leaf)) != Kind::Unsupported)))) {
     plan.standalone = true;
     return plan;
   }
@@ -2449,6 +2452,11 @@ VolumePlan resolve_volumes(const std::string &path, const LayerFiles *allowed, b
     return plan;
   }
   plan.first = standard_leader(path);
+  if (kind == Kind::Rar && plan.first != path && !eligible_part(plan.first, allowed)) {
+    // A standalone RAR renamed to .r00 or .part02.rar can identify itself.
+    plan.first = path;
+    plan.standalone = true;
+  }
   if (!raw || numeric_volume_name(path) || plan.first != path) return plan;
 
   const auto base = basename_lower(stem);
@@ -2594,7 +2602,10 @@ ArchiverResult open_archive_impl(const char *input_path, const char *engine_path
     }
     result = open_numeric_volume(archive.get(), kind, archive_path, pw);
   } else {
-    result = open_kind(archive.get(), kind, archive_path, pw, &archive->volumes);
+    // The ZIP handler also interprets .zNN on its own. Do not supply a
+    // volume callback for a complete ZIP with a misleading part number.
+    const bool single_zip = plan.standalone && kind == Kind::Zip && numeric_volume_name(archive_path);
+    result = open_kind(archive.get(), kind, archive_path, pw, single_zip ? nullptr : &archive->volumes);
   }
 
   if (archive->volumes.raw_z && archive->volumes.missing.empty() &&
